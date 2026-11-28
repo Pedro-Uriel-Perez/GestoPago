@@ -29,6 +29,7 @@ import com.proyecto.servicios.repositorys.compras.ConciliacionPendienteRepositor
 import com.proyecto.servicios.repositorys.compras.PagoRepository;
 import com.proyecto.servicios.repositorys.gestopago.GestoPagoProductoRepository;
 import com.proyecto.servicios.security.GestoPagoAesCipher;
+import com.proyecto.servicios.security.SegundoFactor;
 import com.proyecto.servicios.service.CompraService;
 import com.proyecto.servicios.service.MailService;
 import feign.FeignException;
@@ -44,7 +45,6 @@ import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 
 import java.math.BigDecimal;
-import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -54,6 +54,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service
 @Slf4j
@@ -66,6 +68,8 @@ public class CompraServiceImpl implements CompraService {
     private static final int TIPO_FRONT_PAGO_SERVICIO = 2;
     private static final int TIPO_FRONT_CONSULTA = 4;
     private static final String MENSAJE_EXITOSO = "Transaccion exitosa";
+    private static final Pattern MENSAJE_INTERNO = Pattern.compile("message=([^,}]+)");
+    private static final int LARGO_MAXIMO_MENSAJE = 200;
     private static final String MENSAJE_PENDIENTE = "No fue posible confirmar si la transaccion se proceso en "
             + "GestoPago. Se va a verificar manualmente, no la reintentes.";
 
@@ -81,7 +85,7 @@ public class CompraServiceImpl implements CompraService {
     private final MailService mailService;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
-    private final SecureRandom generadorAleatorio = new SecureRandom();
+    private final SegundoFactor segundoFactor;
 
     @Value("${gestopago.sendtx.unidad}")
     private String unidad;
@@ -103,7 +107,8 @@ public class CompraServiceImpl implements CompraService {
                               GestoPagoAesCipher cipher,
                               MailService mailService,
                               StringRedisTemplate redisTemplate,
-                              ObjectMapper objectMapper) {
+                              ObjectMapper objectMapper,
+                              SegundoFactor segundoFactor) {
         this.cuentaRepository = cuentaRepository;
         this.saldoRepository = saldoRepository;
         this.productoRepository = productoRepository;
@@ -116,6 +121,7 @@ public class CompraServiceImpl implements CompraService {
         this.mailService = mailService;
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
+        this.segundoFactor = segundoFactor;
     }
 
     @Override
@@ -148,7 +154,6 @@ public class CompraServiceImpl implements CompraService {
             String telefono = resolverTelefono(producto, request);
             String referencia = resolverReferencia(producto, request);
             exigirReferenciaValidada(producto, referencia);
-            String codigoVerificacion = generarCodigoVerificacion();
 
             CompraPendiente pendiente = new CompraPendiente(
                     cliente.getId(),
@@ -161,19 +166,17 @@ public class CompraServiceImpl implements CompraService {
                     generarUpc(),
                     unidad,
                     LocalDateTime.now(ZonaHoraria.MEXICO).format(FORMATO_HORA_LOCAL),
-                    request.getMonto(),
-                    codigoVerificacion);
+                    request.getMonto());
 
             guardarPendiente(operacionId, pendiente);
-            mailService.enviarCodigoVerificacion(cliente.getCorreoElectronico(), codigoVerificacion);
         } catch (RuntimeException e) {
             liberarOperacion(operacionId, cuenta.getId());
             throw e;
         }
 
-        log.info("Compra iniciada, pendiente de verificacion 2FA. operacionId={}, clienteId={}",
+        log.info("Compra iniciada, pendiente del codigo de la app de autenticacion. operacionId={}, clienteId={}",
                 operacionId, cliente.getId());
-        return new CompraIniciadaResponse(operacionId, "Se envio un codigo de verificacion a tu correo electronico");
+        return new CompraIniciadaResponse(operacionId, "Confirma el pago con el codigo de tu app de autenticacion");
     }
 
     /**
@@ -225,9 +228,6 @@ public class CompraServiceImpl implements CompraService {
         if (!pendiente.getClienteId().equals(clienteIdAutenticado)) {
             throw new NegocioException(HttpStatus.FORBIDDEN, "Esta operacion no pertenece al cliente autenticado");
         }
-        if (!pendiente.getCodigoVerificacion().equals(request.getCodigoVerificacion())) {
-            throw new NegocioException(HttpStatus.UNAUTHORIZED, "El codigo de verificacion no es correcto");
-        }
 
         Cuenta cuenta = cuentaRepository.findWithLockingById(pendiente.getCuentaId())
                 .orElseThrow(() -> new NegocioException(HttpStatus.NOT_FOUND, "La cuenta de la compra ya no existe"));
@@ -239,6 +239,10 @@ public class CompraServiceImpl implements CompraService {
         if (!Boolean.TRUE.equals(redisTemplate.hasKey(clavePendiente(request.getOperacionId())))) {
             throw new NegocioException(HttpStatus.NOT_FOUND, "La operacion ya fue procesada o expiro");
         }
+
+        // Codigo de la app de autenticacion (2FA). Despues del candado: un
+        // doble envio se corta arriba como "ya procesada" y no gasta el codigo.
+        segundoFactor.verificar(pendiente.getClienteId(), request.getCodigoVerificacion());
 
         BigDecimal saldoActual = saldoVigente(cuenta.getId());
         if (saldoActual.compareTo(pendiente.getMonto()) < 0) {
@@ -268,7 +272,7 @@ public class CompraServiceImpl implements CompraService {
         if (!respuesta.esExitoso()) {
             liberarOperacion(request.getOperacionId(), pendiente.getCuentaId());
             String mensaje = respuesta.getMensaje() != null && respuesta.getMensaje().getTexto() != null
-                    ? respuesta.getMensaje().getTexto()
+                    ? mensajeLegible(respuesta.getMensaje().getTexto())
                     : "GestoPago rechazo la transaccion (codigo " + codigo + ")";
             Pago pago = registrarPago(request.getOperacionId(), pendiente, Pago.ESTADO_RECHAZADO, respuesta, mensaje);
             return resultado(pago, cuenta, null);
@@ -443,7 +447,7 @@ public class CompraServiceImpl implements CompraService {
 
         GestoPagoSenTxResponse respuesta = bitacora.registrar("verifyReference", null, payloadJson,
                 () -> senTxClient.verifyReference(form));
-        String texto = respuesta.getMensaje() != null ? respuesta.getMensaje().getTexto() : null;
+        String texto = respuesta.getMensaje() != null ? mensajeLegible(respuesta.getMensaje().getTexto()) : null;
         log.info("Referencia verificada con GestoPago. idProducto={}, idServicio={}, codigo={}",
                 producto.getIdProducto(), producto.getIdServicio(),
                 respuesta.getMensaje() != null ? respuesta.getMensaje().getCodigo() : null);
@@ -543,7 +547,7 @@ public class CompraServiceImpl implements CompraService {
         respuesta.setEstado(pago.getEstado());
         respuesta.setIdTransaccion(pago.getIdTransaccion());
         respuesta.setNumeroAutorizacion(pago.getNumeroAutorizacion());
-        respuesta.setMensaje(pago.getMensaje());
+        respuesta.setMensaje(mensajeLegible(pago.getMensaje()));
         respuesta.setFecha(pago.getFecha());
         respuesta.setConcepto(concepto(pago));
         respuesta.setCodigoRespuesta(pago.getCodigoRespuesta());
@@ -661,8 +665,19 @@ public class CompraServiceImpl implements CompraService {
                 .orElse(BigDecimal.ZERO);
     }
 
-    private String generarCodigoVerificacion() {
-        return String.format("%06d", generadorAleatorio.nextInt(1_000_000));
+    /**
+     * GestoPago a veces manda en TEXTO un volcado interno, por ejemplo
+     * "{validationCompleted=false, IP=..., validIPS=[...], message=Origen
+     * Valido, ...}". Al cliente solo le sirve el mensaje; el texto completo
+     * queda en la bitacora (gestopago_bitacora).
+     */
+    static String mensajeLegible(String texto) {
+        if (texto == null) {
+            return null;
+        }
+        Matcher interno = MENSAJE_INTERNO.matcher(texto);
+        String limpio = interno.find() ? interno.group(1).trim() : texto.trim();
+        return limpio.length() > LARGO_MAXIMO_MENSAJE ? limpio.substring(0, LARGO_MAXIMO_MENSAJE) + "..." : limpio;
     }
 
     private String generarUpc() {

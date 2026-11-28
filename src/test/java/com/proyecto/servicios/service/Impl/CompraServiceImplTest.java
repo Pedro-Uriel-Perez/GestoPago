@@ -27,6 +27,7 @@ import com.proyecto.servicios.repositorys.compras.ConciliacionPendienteRepositor
 import com.proyecto.servicios.repositorys.compras.PagoRepository;
 import com.proyecto.servicios.repositorys.gestopago.GestoPagoProductoRepository;
 import com.proyecto.servicios.security.GestoPagoAesCipher;
+import com.proyecto.servicios.security.SegundoFactor;
 import com.proyecto.servicios.service.MailService;
 import feign.FeignException;
 import feign.RetryableException;
@@ -49,6 +50,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
@@ -95,6 +97,9 @@ class CompraServiceImplTest {
     @Mock
     private ValueOperations<String, String> valueOperations;
 
+    @Mock
+    private SegundoFactor segundoFactor;
+
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     private CompraServiceImpl compraService;
@@ -103,7 +108,7 @@ class CompraServiceImplTest {
     void setUp() {
         compraService = new CompraServiceImpl(cuentaRepository, saldoRepository, productoRepository,
                 conciliacionRepository, pagoRepository, new GestoPagoCatalogo("https://imagenes.test"),
-                bitacora, senTxClient, cipher, mailService, redisTemplate, objectMapper);
+                bitacora, senTxClient, cipher, mailService, redisTemplate, objectMapper, segundoFactor);
         lenient().when(bitacora.registrar(anyString(), any(), any(), any())).thenAnswer(inv ->
                 inv.<java.util.function.Supplier<GestoPagoSenTxResponse>>getArgument(3).get());
         ReflectionTestUtils.setField(compraService, "unidad", "083");
@@ -170,7 +175,7 @@ class CompraServiceImplTest {
 
     private void prepararPendienteEnRedis() throws Exception {
         CompraPendiente pendiente = new CompraPendiente(CLIENTE_ID, CUENTA_ID, 582, 133, "5555555551", null, null,
-                "UPC123", "083", "20220101235900", BigDecimal.TEN, "111111");
+                "UPC123", "083", "20220101235900", BigDecimal.TEN);
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.get("compra:pendiente:" + OPERACION_ID)).thenReturn(objectMapper.writeValueAsString(pendiente));
     }
@@ -209,7 +214,6 @@ class CompraServiceImplTest {
                 .isInstanceOf(NegocioException.class)
                 .hasFieldOrPropertyWithValue("status", HttpStatus.FORBIDDEN);
 
-        verify(mailService, never()).enviarCodigoVerificacion(any(), any());
     }
 
     @Test
@@ -248,7 +252,6 @@ class CompraServiceImplTest {
                 .hasFieldOrPropertyWithValue("status", HttpStatus.CONFLICT);
 
         verify(productoRepository, never()).findByIdProducto(any());
-        verify(mailService, never()).enviarCodigoVerificacion(any(), any());
         verify(redisTemplate, never()).delete(anyString());
     }
 
@@ -313,7 +316,6 @@ class CompraServiceImplTest {
                 .isInstanceOf(NegocioException.class)
                 .hasFieldOrPropertyWithValue("status", HttpStatus.CONFLICT);
 
-        verify(mailService, never()).enviarCodigoVerificacion(any(), any());
         verify(redisTemplate).delete("compra:cuenta-activa:" + CUENTA_ID);
     }
 
@@ -334,7 +336,7 @@ class CompraServiceImplTest {
     }
 
     @Test
-    void iniciarCompra_datosValidos_reservaLaCuentaGuardaPendienteYMandaCorreo() {
+    void iniciarCompra_datosValidos_reservaLaCuentaYGuardaPendienteSinMandarCorreo() {
         when(cuentaRepository.findByNumeroCuenta("1234567890")).thenReturn(Optional.of(cuentaDe(clienteActivo())));
         reservaDeCuentaDisponible();
         when(productoRepository.findByIdProducto(582)).thenReturn(Optional.of(productoRecargaDe10Pesos()));
@@ -346,25 +348,9 @@ class CompraServiceImplTest {
         assertThat(resultado.getOperacionId()).isNotBlank();
         verify(valueOperations).setIfAbsent(eq("compra:cuenta-activa:" + CUENTA_ID), eq(resultado.getOperacionId()), any());
         verify(valueOperations).set(eq("compra:pendiente:" + resultado.getOperacionId()), anyString(), any());
-        verify(mailService).enviarCodigoVerificacion(eq("cliente@correo.com"), anyString());
         verify(redisTemplate, never()).delete(anyString());
-    }
-
-    @Test
-    void iniciarCompra_fallaElEnvioDelCorreo_liberaLaReservaParaPoderReintentar() {
-        when(cuentaRepository.findByNumeroCuenta("1234567890")).thenReturn(Optional.of(cuentaDe(clienteActivo())));
-        reservaDeCuentaDisponible();
-        when(productoRepository.findByIdProducto(582)).thenReturn(Optional.of(productoRecargaDe10Pesos()));
-        when(saldoRepository.findFirstByCuentaIdOrderByIdDesc(CUENTA_ID))
-                .thenReturn(Optional.of(saldoDe("100.00")));
-        doThrow(new org.springframework.mail.MailSendException("smtp caido"))
-                .when(mailService).enviarCodigoVerificacion(anyString(), anyString());
-
-        CompraRequest solicitud = requestRecarga(BigDecimal.TEN);
-        assertThatThrownBy(() -> compraService.iniciarCompra(solicitud, CLIENTE_ID))
-                .isInstanceOf(org.springframework.mail.MailSendException.class);
-
-        verify(redisTemplate).delete("compra:cuenta-activa:" + CUENTA_ID);
+        verifyNoInteractions(mailService);
+        assertThat(resultado.getMensaje()).contains("app de autenticacion");
     }
 
     // ---------- confirmarCompra ----------
@@ -393,8 +379,12 @@ class CompraServiceImplTest {
     }
 
     @Test
-    void confirmarCompra_codigoIncorrecto_lanzaError401() throws Exception {
+    void confirmarCompra_codigoDeLaAppIncorrecto_lanzaError401SinLlamarAGestoPago() throws Exception {
         prepararPendienteEnRedis();
+        when(cuentaRepository.findWithLockingById(CUENTA_ID)).thenReturn(Optional.of(cuentaDe(clienteActivo())));
+        when(redisTemplate.hasKey("compra:pendiente:" + OPERACION_ID)).thenReturn(true);
+        doThrow(new NegocioException(HttpStatus.UNAUTHORIZED, "El codigo de verificacion no es correcto"))
+                .when(segundoFactor).verificar(CLIENTE_ID, "999999");
 
         CompraConfirmarRequest confirmacion = confirmarConPin("999999");
         assertThatThrownBy(() -> compraService.confirmarCompra(confirmacion, CLIENTE_ID))
@@ -417,6 +407,8 @@ class CompraServiceImplTest {
 
         verify(senTxClient, never()).sendTx(any());
         verify(saldoRepository, never()).save(any());
+        // El doble envio no gasta el codigo de la app.
+        verifyNoInteractions(segundoFactor);
     }
 
     @Test
@@ -576,6 +568,31 @@ class CompraServiceImplTest {
         assertThat(pago.getIdTransaccion()).isEqualTo("999");
         assertThat(pago.getNumeroAutorizacion()).isEqualTo("AUTH123");
         assertThat(pago.getCodigoRespuesta()).isEqualTo("01");
+    }
+
+    @Test
+    void confirmarCompra_rechazoConVolcadoInterno_muestraSoloElMensajeDeGestoPago() throws Exception {
+        prepararPendienteEnRedis();
+        prepararCuentaBloqueadaConSaldo("100.00");
+        when(cipher.encriptar(anyString())).thenReturn("cifrado");
+        GestoPagoSenTxResponse rechazo = respuestaGestoPago("55", "{validationCompleted=false, "
+                + "codigoDispositivo=GPS83-TPV-17, IP=74.220.48.71, isValid=false, validIPS=(83): , (83) "
+                + "[163.192.134.186],[44.205.98.58], message=Origen Valido, idDistribuidor=83}");
+        rechazo.setNumAutorizacion("-1");
+        when(senTxClient.sendTx(any())).thenReturn(rechazo);
+
+        CompraResultadoResponse resultado = compraService.confirmarCompra(confirmarConPin("111111"), CLIENTE_ID);
+
+        assertThat(resultado.getMensaje()).isEqualTo("Origen Valido");
+        assertThat(resultado.getComprobante().getMensaje()).isEqualTo("Origen Valido");
+        assertThat(pagoGuardado().getMensaje()).isEqualTo("Origen Valido");
+    }
+
+    @Test
+    void mensajeLegible_recortaTextosMuyLargosYDejaLosNormales() {
+        assertThat(CompraServiceImpl.mensajeLegible("Saldo insuficiente")).isEqualTo("Saldo insuficiente");
+        assertThat(CompraServiceImpl.mensajeLegible("x".repeat(300))).hasSize(203).endsWith("...");
+        assertThat(CompraServiceImpl.mensajeLegible(null)).isNull();
     }
 
     @Test
@@ -857,7 +874,6 @@ class CompraServiceImplTest {
                 .isInstanceOf(NegocioException.class)
                 .hasFieldOrPropertyWithValue("status", HttpStatus.BAD_REQUEST)
                 .hasMessageContaining("Referencia Invalida");
-        verify(mailService, never()).enviarCodigoVerificacion(any(), any());
         verify(redisTemplate).delete("compra:cuenta-activa:" + CUENTA_ID);
     }
 
@@ -872,7 +888,6 @@ class CompraServiceImplTest {
         CompraIniciadaResponse resultado = compraService.iniciarCompra(requestPagoDeServicio(), CLIENTE_ID);
 
         assertThat(resultado.getOperacionId()).isNotBlank();
-        verify(mailService).enviarCodigoVerificacion(eq("cliente@correo.com"), anyString());
     }
 
     @Test

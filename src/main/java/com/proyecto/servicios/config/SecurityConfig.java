@@ -1,6 +1,7 @@
 package com.proyecto.servicios.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.proyecto.servicios.entity.clientes.Sesion;
 import com.proyecto.servicios.security.JwtAuthenticationFilter;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
@@ -55,20 +56,36 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(RUTAS_PUBLICAS).permitAll()
                         .requestMatchers(HttpMethod.POST, "/clientes").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/login").permitAll()
-                        .requestMatchers("/clientes/**", "/cuentas/**", "/login/**", "/compras/**").authenticated()
+                        .requestMatchers(HttpMethod.POST, "/login", "/login/2fa").permitAll()
+                        .requestMatchers("/clientes/**", "/cuentas/**", "/login/**", "/compras/**", "/perfil/**")
+                        .authenticated()
                         .anyRequest().permitAll())
                 .exceptionHandling(eh -> eh.authenticationEntryPoint(
-                        (request, response, ex) -> responderNoAutenticado(response)))
+                        (request, response, ex) -> responderNoAutenticado(request, response)))
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
     }
 
-    private void responderNoAutenticado(jakarta.servlet.http.HttpServletResponse response) throws java.io.IOException {
+    /**
+     * Todos los mensajes empiezan con "Token invalido" (asi las apps saben que
+     * deben regresar al login); si la sesion se cerro por otro inicio de
+     * sesion o por inactividad, se dice el motivo.
+     */
+    private void responderNoAutenticado(jakarta.servlet.http.HttpServletRequest request,
+                                        jakarta.servlet.http.HttpServletResponse response) throws java.io.IOException {
+        Object motivo = request.getAttribute(JwtAuthenticationFilter.ATRIBUTO_MOTIVO_CIERRE);
+        String mensaje;
+        if (Sesion.CERRADA_POR_OTRO_DISPOSITIVO.equals(motivo)) {
+            mensaje = "Token invalido: tu sesion se cerro porque se inicio sesion en otro dispositivo";
+        } else if (Sesion.CERRADA_POR_INACTIVIDAD.equals(motivo)) {
+            mensaje = "Token invalido: tu sesion se cerro por inactividad";
+        } else {
+            mensaje = "Token invalido, ausente o sesion expirada";
+        }
         response.setStatus(401);
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-        objectMapper.writeValue(response.getWriter(),
-                Map.of("codigo", 401, "mensaje", "Token invalido, ausente o sesion expirada"));
+        response.setCharacterEncoding("UTF-8");
+        objectMapper.writeValue(response.getWriter(), Map.of("codigo", 401, "mensaje", mensaje));
     }
 }

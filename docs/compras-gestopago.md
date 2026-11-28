@@ -9,7 +9,7 @@ diseño.
 ## 1. Flujo general
 
 La operación se divide en dos pasos porque exige un segundo factor de
-autenticación (PIN por correo) antes de mover dinero.
+autenticación (código de la app de autenticación; antes era un PIN por correo) antes de mover dinero.
 
 ```
 POST /compras              POST /compras/confirmar
@@ -57,7 +57,11 @@ deja `JwtAuthenticationFilter`), no del body. Así un cliente con sesión
 válida no puede comprar con el `numeroCuenta` de otro (`403`), ni confirmar
 una operación iniciada por otro (`403`).
 
-**Segundo factor.** El PIN es de 6 dígitos, se genera con `SecureRandom`,
+> Desde 2026-11 el segundo factor es el código de la app de autenticación
+> del cliente (TOTP, ver `plataforma-pagos.md` sección 1), no un PIN por correo.
+> Se revisa después del candado de la cuenta, para que un doble envío no lo gaste.
+
+**Segundo factor (versión anterior).** El PIN es de 6 dígitos, se genera con `SecureRandom`,
 expira a los 5 minutos y no se escribe en ningún log.
 
 **Información sensible en respuestas y logs.** Todos los errores pasan por

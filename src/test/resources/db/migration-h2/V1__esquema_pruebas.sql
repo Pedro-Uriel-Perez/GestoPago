@@ -150,6 +150,9 @@ CREATE TABLE logins (
     fecha_ultimo_acceso TIMESTAMP,
     fecha_creacion      TIMESTAMP NOT NULL DEFAULT NOW(),
     password_hash       TEXT,
+    totp_secreto        TEXT,
+    totp_activo         BOOLEAN   NOT NULL DEFAULT FALSE,
+    totp_ultimo_periodo BIGINT,
     CONSTRAINT uq_logins_cliente UNIQUE (cliente_id),
     CONSTRAINT fk_logins_cliente FOREIGN KEY (cliente_id) REFERENCES clientes (id)
 );
@@ -176,6 +179,7 @@ CREATE TABLE sesiones (
     activa              BOOLEAN     NOT NULL DEFAULT TRUE,
     fecha_inicio        TIMESTAMP   NOT NULL DEFAULT NOW(),
     fecha_ultimo_acceso TIMESTAMP   NOT NULL DEFAULT NOW(),
+    motivo_cierre       VARCHAR(20),
     CONSTRAINT uq_sesiones_identificador UNIQUE (identificador),
     CONSTRAINT fk_sesiones_cliente FOREIGN KEY (cliente_id) REFERENCES clientes (id)
 );

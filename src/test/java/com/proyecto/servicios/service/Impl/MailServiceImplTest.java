@@ -68,20 +68,19 @@ class MailServiceImplTest {
     }
 
     @Test
-    void enviarCodigoVerificacion_mandaElPinEnHtmlYTextoPlanoDesdeGestoPago() throws Exception {
-        mailService.enviarCodigoVerificacion("cliente@correo.com", "123456");
+    void enviarAlertaInicioSesion_mandaHtmlYTextoPlanoDesdeGestoPagoYDiceQueSeCerroLaOtra() throws Exception {
+        mailService.enviarAlertaInicioSesion("cliente@correo.com", "WEB", LocalDateTime.of(2026, 11, 13, 10, 42));
 
         MimeMessage mensaje = mensajeEnviado();
         InternetAddress de = (InternetAddress) mensaje.getFrom()[0];
         assertThat(de.getAddress()).isEqualTo("remitente@correo.com");
         assertThat(de.getPersonal()).isEqualTo("GestoPago");
         assertThat(((InternetAddress) mensaje.getAllRecipients()[0]).getAddress()).isEqualTo("cliente@correo.com");
-        assertThat(mensaje.getSubject()).isEqualTo("Codigo de verificacion GestoPago");
 
         List<String> partes = partesDeTexto(mensaje);
         assertThat(partes).hasSize(2);
-        assertThat(partes.get(0)).contains("123456").contains("5 minutos").doesNotContain("<");
-        assertThat(partes.get(1)).contains("<html").contains("123456").contains("Confirma tu pago");
+        assertThat(partes.get(0)).contains("cerramos la sesion").doesNotContain("<");
+        assertThat(partes.get(1)).contains("<html").contains("cerramos la sesión");
     }
 
     @Test

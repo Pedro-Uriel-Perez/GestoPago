@@ -5,31 +5,45 @@ la app móvil (Flutter) ofrezcan las mismas funciones con las mismas
 credenciales. El flujo de pago en dos pasos (PIN por correo, `sendTx`,
 conciliación con `confirmTx`) se explica en `compras-gestopago.md`.
 
-## 1. Sesiones por dispositivo
+## 1. Inicio de sesión con app de autenticación y una sola sesión
 
-Un cliente puede tener **una sesión activa por dispositivo** (`WEB` y `MOVIL`)
-al mismo tiempo. Las sesiones viven en la tabla `sesiones` (migración V13).
+El inicio de sesión va en **dos pasos** y pide siempre el código de una app de
+autenticación (Google Authenticator, Microsoft Authenticator…), con el
+estándar TOTP (RFC 6238: 6 dígitos que cambian cada 30 segundos).
 
 | Endpoint | Descripción |
 |---|---|
-| `POST /login` | Body: `correoElectronico`, `password`, `dispositivo` (`WEB` o `MOVIL`, opcional; por defecto `WEB`). Regresa `{ "jwt": "..." }`. |
-| `GET /login/sesiones` | Sesiones activas del cliente autenticado: `dispositivo`, `fechaInicio`, `fechaUltimoAcceso`, `actual`. |
-| `POST /login/{clienteId}/cerrar` | Cierra **solo** la sesión del dispositivo que hace la petición. |
+| `POST /login` | Body: `correoElectronico`, `password`, `dispositivo` (`WEB` o `MOVIL`). Si la contraseña es correcta regresa `paso` y un `tokenTemporal` (5 minutos). |
+| `POST /login/2fa` | Body: `tokenTemporal`, `codigo` (6 dígitos). Regresa `{ "paso": "LISTO", "jwt": "..." }`. |
+| `GET /login/sesiones` | La sesión activa del cliente. |
+| `POST /login/{clienteId}/cerrar` | Cierra la sesión del dispositivo que hace la petición. |
+
+`paso` en la respuesta de `POST /login`:
+
+- `CODIGO_2FA`: el cliente ya conectó su app; falta el código.
+- `CONFIGURAR_2FA`: primera vez (por ejemplo, justo después de registrarse).
+  Trae `qr` (PNG como data URI), `secreto` (para escribirlo a mano) y
+  `uriOtpauth` (en el celular abre la app de autenticación directo). Con el
+  primer código correcto la app queda conectada. **Es obligatorio**: sin él no
+  se puede entrar.
 
 Reglas:
 
-- Iniciar sesión en un dispositivo **no** cierra la sesión del otro. Volver a
-  iniciar sesión en el mismo tipo de dispositivo sí reemplaza la anterior.
-- El JWT lleva el claim `sid` (identificador de la sesión). En cada petición,
-  `JwtAuthenticationFilter` exige que esa sesión siga activa y que el token
-  coincida con el guardado (cifrado con AES).
-- **Alerta de nuevo inicio de sesión:** si al iniciar sesión el cliente ya
-  tenía otra sesión abierta, se le envía un correo de aviso. Además, cada app
-  consulta `GET /login/sesiones` y muestra un aviso cuando aparece una sesión
-  de otro dispositivo. Si el correo falla, el inicio de sesión no se bloquea.
-- **Inactividad:** cada petición autenticada cuenta como actividad. Una sesión
-  sin actividad durante `security.session.inactividad-minutos` (5) se cierra.
-  La consulta periódica a `GET /login/sesiones` no cuenta como actividad.
+- El secreto se guarda cifrado con AES (`logins.totp_secreto`, migración V19).
+- Se acepta el código del periodo actual, el anterior y el siguiente (por si
+  el reloj del celular va desfasado), y **el mismo código no sirve dos veces**
+  (`logins.totp_ultimo_periodo`).
+- Después de 5 códigos incorrectos se bloquea 5 minutos (`429`).
+- **Una sola sesión por cliente:** al entrar en un dispositivo se cierra la
+  sesión del otro. El dispositivo que se quedó sin sesión recibe `401` con el
+  mensaje "Token invalido: tu sesion se cerro porque se inicio sesion en otro
+  dispositivo" (columna `sesiones.motivo_cierre`), y al cliente le llega un
+  correo de aviso. Si el correo falla, el inicio de sesión no se bloquea.
+- El JWT lleva el claim `sid`; en cada petición `JwtAuthenticationFilter` exige
+  que esa sesión siga activa y que el token coincida con el guardado.
+- **Inactividad:** una sesión sin actividad durante
+  `security.session.inactividad-minutos` (5) se cierra. La consulta periódica a
+  `GET /login/sesiones` no cuenta como actividad.
 
 ## 2. Catálogo
 
@@ -85,7 +99,9 @@ Campos: `nombreServicio`, `nombreProducto`, `logoUrl`, `fecha`, `referencia`,
 
 ## 5. Comprobante de pago
 
-`POST /compras/confirmar` regresa siempre un comprobante, también cuando
+`POST /compras/confirmar` se confirma con el **código de la app de
+autenticación** (campo `codigoVerificacion`; ya no se manda PIN por correo) y
+regresa siempre un comprobante, también cuando
 GestoPago rechaza el pago (por ejemplo `55 "Origen Valido"`, con número de
 autorización `-1`). El mismo comprobante se envía por correo al cliente
 (HTML y texto plano) cuando el pago ya quedó guardado.
@@ -108,7 +124,7 @@ Respuesta: `estado`, `mensaje`, `numeroAutorizacion`, `idTransaccion`,
 | `telefono` / `referencia` | A qué número o referencia se aplicó. |
 | `numeroAutorizacion` | Autorización de GestoPago (`-1` si lo rechazó). |
 | `idTransaccion` | Folio de GestoPago (`ID_TX`), si lo dio. |
-| `codigoRespuesta`, `mensaje` | Código y texto que respondió GestoPago. |
+| `codigoRespuesta`, `mensaje` | Código y texto que respondió GestoPago. Si el texto trae un volcado interno (`{..., message=Origen Valido, ...}`) solo se muestra el `message`; el texto completo queda en `gestopago_bitacora`. |
 | `upc` | Identificador único que se mandó a GestoPago (15 caracteres). |
 | `horaLocal` | Hora enviada a GestoPago (`yyyyMMddHHmmss`). |
 | `dispositivo`, `unidad` | Terminal registrada en GestoPago (`GPS83-TPV-17`) y unidad (`083`). |
@@ -118,11 +134,28 @@ Respuesta: `estado`, `mensaje`, `numeroAutorizacion`, `idTransaccion`,
 
 Estos datos se guardan en `pagos` (migración V18) al momento del pago.
 
-## 6. Depósitos
+## 6. Saldo inicial y perfil
 
-`POST /cuentas/depositos` — body: `numeroCuenta`, `monto` (0.01 a 50,000.00).
-Abona saldo a la cuenta del cliente autenticado (movimiento `DEPOSITO`) y
-regresa la cuenta con su saldo actualizado. 403 si la cuenta es de otro cliente.
+Ya no hay depósitos: cada cuenta nueva se abre con un **saldo inicial de
+$5,000** (movimiento `APERTURA`, propiedad `cuentas.saldo-inicial`).
+
+El cliente puede cambiar su perfil (siempre el suyo: el cliente sale del JWT):
+
+| Endpoint | Body | Pide código de la app |
+|---|---|---|
+| `PUT /perfil/domicilio` | igual que el domicilio del registro | No |
+| `PUT /perfil/empleo` | `ocupacionId`, `empresa`, `rangoIngresoId` | No |
+| `PUT /perfil/contacto` | `telefonoMovil`, `telefonoAlternativo` | No |
+| `PUT /perfil/correo` | `correoElectronico`, `codigo` | Sí |
+| `PUT /perfil/password` | `passwordActual`, `passwordNueva`, `codigo` | Sí (y la contraseña actual) |
+
+Nombre, fecha de nacimiento, CURP, RFC, sexo y nacionalidad no se pueden
+cambiar: son los datos de identidad.
+
+**Validaciones en vivo del registro** (públicas): `POST /validaciones/correo`
+(`{correo}`: formato, dominio y si ya está registrado), `POST
+/validaciones/curp` y `POST /validaciones/rfc` (`{valor}`: formato y si ya
+está registrada). Responden `{valido, mensaje}`.
 
 ## 7. Requisitos de la especificación de GestoPago
 
@@ -142,6 +175,7 @@ regresa la cuenta con su saldo actualizado. 403 si la cuenta es de otro cliente.
 |---|---|---|
 | `SEPOMEX_CARGA_AL_ARRANCAR` | Descargar el catálogo de códigos postales de Correos de México si la tabla está vacía. | `true` |
 | `CORREO_VERIFICAR_DOMINIO` | Revisar en el DNS el dominio del correo al registrarse. | `true` |
+| `CUENTAS_SALDO_INICIAL` | Saldo con el que se abre cada cuenta nueva. | `5000` |
 | `CORS_ORIGENES` | Orígenes web que pueden llamar a la API. | `localhost` y `*.onrender.com` |
 | `GESTOPAGO_EXIGIR_VALIDACION_REFERENCIA` | Bloquear pagos con referencia inválida. | `true` |
 | `MAIL_HOST` / `MAIL_PORT` | Servidor y puerto SMTP. | `smtp.gmail.com` / `587` |

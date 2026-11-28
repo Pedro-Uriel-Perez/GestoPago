@@ -4,11 +4,14 @@ import com.proyecto.servicios.entity.clientes.Cliente;
 import com.proyecto.servicios.entity.clientes.Login;
 import com.proyecto.servicios.entity.clientes.Sesion;
 import com.proyecto.servicios.exception.NegocioException;
+import com.proyecto.servicios.model.clientes.LoginResponse;
 import com.proyecto.servicios.model.clientes.SesionResponse;
 import com.proyecto.servicios.repositorys.clientes.ClienteRepository;
 import com.proyecto.servicios.repositorys.clientes.LoginRepository;
 import com.proyecto.servicios.repositorys.clientes.SesionRepository;
 import com.proyecto.servicios.security.JwtService;
+import com.proyecto.servicios.security.SegundoFactor;
+import com.proyecto.servicios.security.Totp;
 import com.proyecto.servicios.service.MailService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -16,11 +19,14 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.http.HttpStatus;
 import org.springframework.mail.MailSendException;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -56,6 +62,18 @@ class LoginServiceImplTest {
     @Mock
     private MailService mailService;
 
+    @Mock
+    private Totp totp;
+
+    @Mock
+    private SegundoFactor segundoFactor;
+
+    @Mock
+    private StringRedisTemplate redisTemplate;
+
+    @Mock
+    private ValueOperations<String, String> valores;
+
     @InjectMocks
     private LoginServiceImpl loginService;
 
@@ -78,11 +96,28 @@ class LoginServiceImplTest {
         return sesion;
     }
 
-    private void credencialesValidas(List<Sesion> sesionesPrevias) {
+    private Login loginConPassword() {
         Login login = new Login();
+        login.setCliente(cliente());
         login.setPasswordHash(new BCryptPasswordEncoder().encode(PASSWORD));
+        return login;
+    }
+
+    /** Correo y contrasena correctos; regresa el login para ajustar su 2FA. */
+    private Login credencialesValidas() {
+        Login login = loginConPassword();
         when(clienteRepository.findByCorreoElectronico(CORREO)).thenReturn(Optional.of(cliente()));
         when(loginRepository.findByClienteId(1)).thenReturn(Optional.of(login));
+        when(redisTemplate.opsForValue()).thenReturn(valores);
+        return login;
+    }
+
+    /** Ya paso el primer paso en el dispositivo indicado y el codigo es correcto. */
+    private void segundoPasoListo(String dispositivo, List<Sesion> sesionesPrevias) {
+        when(redisTemplate.opsForValue()).thenReturn(valores);
+        when(valores.get("login:2fa:tok")).thenReturn("1|" + dispositivo);
+        when(loginRepository.findByClienteId(1)).thenReturn(Optional.of(loginConPassword()));
+        when(clienteRepository.findById(1)).thenReturn(Optional.of(cliente()));
         when(sesionRepository.findByClienteIdAndActivaTrueOrderByFechaInicioDesc(1)).thenReturn(sesionesPrevias);
         when(jwtService.generarToken(eq(1), eq(CORREO), anyString())).thenReturn("token-generado");
     }
@@ -107,51 +142,131 @@ class LoginServiceImplTest {
     }
 
     @Test
-    void iniciarSesion_primeraSesion_creaSesionWebPorDefectoSinMandarAlerta() {
-        credencialesValidas(List.of());
+    void iniciarSesion_conAppConectada_pideElCodigoSinAbrirSesionTodavia() {
+        Login login = credencialesValidas();
+        login.setTotpActivo(true);
+        login.setTotpSecreto("JBSWY3DPEHPK3PXP");
 
-        String token = loginService.iniciarSesion(CORREO, PASSWORD, null);
+        LoginResponse respuesta = loginService.iniciarSesion(CORREO, PASSWORD, null);
 
-        assertThat(token).isEqualTo("token-generado");
+        assertThat(respuesta.getPaso()).isEqualTo(LoginResponse.PASO_CODIGO);
+        assertThat(respuesta.getJwt()).isNull();
+        assertThat(respuesta.getQr()).isNull();
+        verify(valores).set(eq("login:2fa:" + respuesta.getTokenTemporal()), eq("1|WEB"), any(Duration.class));
+        verify(sesionRepository, never()).save(any());
+    }
+
+    @Test
+    void iniciarSesion_sinAppConectada_creaElSecretoYMandaElQr() {
+        Login login = credencialesValidas();
+        when(totp.generarSecreto()).thenReturn("JBSWY3DPEHPK3PXP");
+        when(totp.uri(CORREO, "JBSWY3DPEHPK3PXP")).thenReturn("otpauth://totp/GestoPago:cliente?secret=JBSWY3DPEHPK3PXP");
+
+        LoginResponse respuesta = loginService.iniciarSesion(CORREO, PASSWORD, "MOVIL");
+
+        assertThat(respuesta.getPaso()).isEqualTo(LoginResponse.PASO_CONFIGURAR);
+        assertThat(respuesta.getSecreto()).isEqualTo("JBSWY3DPEHPK3PXP");
+        assertThat(respuesta.getUriOtpauth()).startsWith("otpauth://totp/");
+        assertThat(respuesta.getQr()).startsWith("data:image/png;base64,");
+        assertThat(login.getTotpSecreto()).isEqualTo("JBSWY3DPEHPK3PXP");
+        verify(loginRepository).save(login);
+    }
+
+    @Test
+    void iniciarSesion_sinAppConectadaPeroConQrPrevio_reutilizaElMismoSecreto() {
+        Login login = credencialesValidas();
+        login.setTotpSecreto("JBSWY3DPEHPK3PXP");
+        when(totp.uri(CORREO, "JBSWY3DPEHPK3PXP")).thenReturn("otpauth://totp/x");
+
+        loginService.iniciarSesion(CORREO, PASSWORD, "WEB");
+
+        verify(totp, never()).generarSecreto();
+        verify(loginRepository, never()).save(any());
+    }
+
+    @Test
+    void completarInicioSesion_primeraSesion_abreLaSesionSinMandarAlerta() {
+        segundoPasoListo("WEB", List.of());
+
+        LoginResponse respuesta = loginService.completarInicioSesion("tok", "123456");
+
+        assertThat(respuesta.getPaso()).isEqualTo(LoginResponse.PASO_LISTO);
+        assertThat(respuesta.getJwt()).isEqualTo("token-generado");
         Sesion sesion = sesionGuardada();
         assertThat(sesion.getDispositivo()).isEqualTo("WEB");
         assertThat(sesion.getActiva()).isTrue();
-        assertThat(sesion.getJwtToken()).isEqualTo("token-generado");
         assertThat(sesion.getIdentificador()).hasSize(36);
+        verify(redisTemplate).delete("login:2fa:tok");
         verify(mailService, never()).enviarAlertaInicioSesion(any(), any(), any());
     }
 
     @Test
-    void iniciarSesion_enMovilConSesionWebAbierta_mantieneLaWebYMandaAlerta() {
+    void completarInicioSesion_enMovilConSesionWebAbierta_cierraLaWebYMandaAlerta() {
         Sesion web = sesionActiva("sid-web", "WEB");
-        credencialesValidas(List.of(web));
+        segundoPasoListo("MOVIL", List.of(web));
 
-        loginService.iniciarSesion(CORREO, PASSWORD, "MOVIL");
+        loginService.completarInicioSesion("tok", "123456");
 
-        assertThat(web.getActiva()).isTrue();
+        assertThat(web.getActiva()).isFalse();
+        assertThat(web.getJwtToken()).isNull();
+        assertThat(web.getMotivoCierre()).isEqualTo(Sesion.CERRADA_POR_OTRO_DISPOSITIVO);
+        verify(sesionRepository).saveAll(List.of(web));
         assertThat(sesionGuardada().getDispositivo()).isEqualTo("MOVIL");
         verify(mailService).enviarAlertaInicioSesion(eq(CORREO), eq("MOVIL"), any(LocalDateTime.class));
     }
 
     @Test
-    void iniciarSesion_enElMismoDispositivo_reemplazaLaSesionAnterior() {
-        Sesion webAnterior = sesionActiva("sid-web", "WEB");
-        credencialesValidas(List.of(webAnterior));
-
-        loginService.iniciarSesion(CORREO, PASSWORD, "WEB");
-
-        assertThat(webAnterior.getActiva()).isFalse();
-        assertThat(webAnterior.getJwtToken()).isNull();
-        verify(sesionRepository).saveAll(List.of(webAnterior));
-    }
-
-    @Test
-    void iniciarSesion_siFallaElCorreoDeAlerta_igualEntregaElToken() {
-        credencialesValidas(List.of(sesionActiva("sid-web", "WEB")));
+    void completarInicioSesion_siFallaElCorreoDeAlerta_igualEntregaElToken() {
+        segundoPasoListo("MOVIL", List.of(sesionActiva("sid-web", "WEB")));
         doThrow(new MailSendException("smtp caido"))
                 .when(mailService).enviarAlertaInicioSesion(any(), any(), any());
 
-        assertThat(loginService.iniciarSesion(CORREO, PASSWORD, "MOVIL")).isEqualTo("token-generado");
+        assertThat(loginService.completarInicioSesion("tok", "123456").getJwt()).isEqualTo("token-generado");
+    }
+
+    @Test
+    void completarInicioSesion_conCodigoIncorrecto_noAbreSesion() {
+        when(redisTemplate.opsForValue()).thenReturn(valores);
+        when(valores.get("login:2fa:tok")).thenReturn("1|WEB");
+        Login login = loginConPassword();
+        when(loginRepository.findByClienteId(1)).thenReturn(Optional.of(login));
+        doThrow(new NegocioException(HttpStatus.UNAUTHORIZED, "El codigo de verificacion no es correcto"))
+                .when(segundoFactor).verificar(login, "000000");
+
+        assertThatThrownBy(() -> loginService.completarInicioSesion("tok", "000000"))
+                .hasFieldOrPropertyWithValue("status", HttpStatus.UNAUTHORIZED);
+        verify(sesionRepository, never()).save(any());
+        verify(redisTemplate, never()).delete(anyString());
+    }
+
+    @Test
+    void completarInicioSesion_conTokenVencido_lanza401() {
+        when(redisTemplate.opsForValue()).thenReturn(valores);
+        when(valores.get("login:2fa:viejo")).thenReturn(null);
+
+        assertThatThrownBy(() -> loginService.completarInicioSesion("viejo", "123456"))
+                .hasFieldOrPropertyWithValue("status", HttpStatus.UNAUTHORIZED)
+                .hasMessageContaining("vencio");
+    }
+
+    @Test
+    void cambiarPassword_conLaActualCorrecta_guardaElNuevoHash() {
+        Login login = loginConPassword();
+        when(loginRepository.findByClienteId(1)).thenReturn(Optional.of(login));
+
+        loginService.cambiarPassword(1, PASSWORD, "nuevaContrasena1");
+
+        assertThat(new BCryptPasswordEncoder().matches("nuevaContrasena1", login.getPasswordHash())).isTrue();
+        verify(loginRepository).save(login);
+    }
+
+    @Test
+    void cambiarPassword_conLaActualIncorrecta_lanza401SinGuardar() {
+        when(loginRepository.findByClienteId(1)).thenReturn(Optional.of(loginConPassword()));
+
+        assertThatThrownBy(() -> loginService.cambiarPassword(1, "equivocada", "nuevaContrasena1"))
+                .hasFieldOrPropertyWithValue("status", HttpStatus.UNAUTHORIZED);
+        verify(loginRepository, never()).save(any());
     }
 
     @Test

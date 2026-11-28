@@ -5,12 +5,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.proyecto.servicios.client.GestoPagoSenTxClient;
 import com.proyecto.servicios.entity.catalogos.CodigoPostal;
 import com.proyecto.servicios.entity.clientes.Cuenta;
+import com.proyecto.servicios.entity.clientes.Login;
 import com.proyecto.servicios.entity.clientes.Saldo;
 import com.proyecto.servicios.entity.gestopago.GestoPagoProducto;
 import com.proyecto.servicios.model.gestopago.GestoPagoSenTxResponse;
 import com.proyecto.servicios.model.productlist.MensajeExternoDTO;
 import com.proyecto.servicios.repositorys.catalogos.CodigoPostalRepository;
 import com.proyecto.servicios.repositorys.clientes.CuentaRepository;
+import com.proyecto.servicios.repositorys.clientes.LoginRepository;
+import com.proyecto.servicios.security.Totp;
 import com.proyecto.servicios.repositorys.clientes.SaldoRepository;
 import com.proyecto.servicios.repositorys.compras.ConciliacionPendienteRepository;
 import com.proyecto.servicios.repositorys.gestopago.GestoPagoProductoRepository;
@@ -56,6 +59,7 @@ import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -97,6 +101,12 @@ class CompraIntegracionTest {
 
     @Autowired
     private CodigoPostalRepository codigoPostalRepository;
+
+    @Autowired
+    private LoginRepository loginRepository;
+
+    @Autowired
+    private Totp totp;
 
     @MockBean
     private GestoPagoSenTxClient senTxClient;
@@ -177,7 +187,55 @@ class CompraIntegracionTest {
         return cp;
     }
 
-    private record ClienteDePrueba(String numeroCuenta, String token, Integer cuentaId) {
+    private record ClienteDePrueba(String numeroCuenta, String token, Integer cuentaId, Integer clienteId,
+                                   String secreto) {
+    }
+
+    private record SesionAbierta(String jwt, String secreto) {
+    }
+
+    /**
+     * Inicio de sesion completo en dos pasos: contrasena y despues el codigo
+     * de la app de autenticacion, calculado aqui con el mismo secreto (el
+     * del QR la primera vez, o el que ya se conoce).
+     */
+    private SesionAbierta iniciarSesion(String correo, String dispositivo, String secretoConocido) throws Exception {
+        MvcResult paso1 = mockMvc.perform(post("/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"correoElectronico\":\"" + correo + "\",\"password\":\"contrasena123\","
+                                + "\"dispositivo\":\"" + dispositivo + "\"}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode respuesta = leer(paso1);
+        String secreto = respuesta.hasNonNull("secreto") ? respuesta.path("secreto").asText() : secretoConocido;
+        Integer clienteId = loginRepository.findAll().stream()
+                .filter(l -> correo.equals(l.getCorreoLogin()))
+                .map(l -> l.getCliente().getId())
+                .findFirst().orElseThrow();
+
+        MvcResult paso2 = mockMvc.perform(post("/login/2fa")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"tokenTemporal\":\"" + respuesta.path("tokenTemporal").asText()
+                                + "\",\"codigo\":\"" + codigoVigente(clienteId, secreto) + "\"}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        return new SesionAbierta(leer(paso2).path("jwt").asText(), secreto);
+    }
+
+    /**
+     * El codigo actual de la app. En la prueba se piden varios codigos dentro
+     * de los mismos 30 segundos; como el mismo codigo no se acepta dos veces,
+     * aqui se "olvida" el ultimo usado antes de calcular el siguiente.
+     */
+    private String codigoVigente(Integer clienteId, String secreto) {
+        Login login = loginRepository.findByClienteId(clienteId).orElseThrow();
+        login.setTotpUltimoPeriodo(null);
+        loginRepository.save(login);
+        return totp.codigo(secreto, totp.periodoActual());
+    }
+
+    private String codigoApp(ClienteDePrueba cliente) {
+        return codigoVigente(cliente.clienteId(), cliente.secreto());
     }
 
     private ClienteDePrueba registrarClienteConSaldo(String saldoInicial) throws Exception {
@@ -223,12 +281,7 @@ class CompraIntegracionTest {
                 .andReturn();
         String numeroCuenta = leer(registro).path("cuenta").path("numeroCuenta").asText();
 
-        MvcResult login = mockMvc.perform(post("/login")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"correoElectronico\":\"" + correo + "\",\"password\":\"contrasena123\"}"))
-                .andExpect(status().isOk())
-                .andReturn();
-        String token = leer(login).path("jwt").asText();
+        SesionAbierta sesion = iniciarSesion(correo, "WEB", null);
 
         Cuenta cuenta = cuentaRepository.findByNumeroCuenta(numeroCuenta).orElseThrow();
         Saldo deposito = new Saldo();
@@ -238,7 +291,8 @@ class CompraIntegracionTest {
         deposito.setDescripcion("Deposito de prueba");
         saldoRepository.save(deposito);
 
-        return new ClienteDePrueba(numeroCuenta, token, cuenta.getId());
+        return new ClienteDePrueba(numeroCuenta, sesion.jwt(), cuenta.getId(), cuenta.getCliente().getId(),
+                sesion.secreto());
     }
 
     private String cuerpoCompra(String numeroCuenta, String monto) {
@@ -254,13 +308,6 @@ class CompraIntegracionTest {
                 .andExpect(status().isOk())
                 .andReturn();
         return leer(resultado).path("operacionId").asText();
-    }
-
-    private String ultimoPinEnviado() {
-        ArgumentCaptor<String> pin = ArgumentCaptor.forClass(String.class);
-        verify(mailService, atLeastOnce()).enviarCodigoVerificacion(anyString(), pin.capture());
-        List<String> pines = pin.getAllValues();
-        return pines.get(pines.size() - 1);
     }
 
     private MvcResult confirmar(ClienteDePrueba cliente, String operacionId, String pin) throws Exception {
@@ -299,7 +346,7 @@ class CompraIntegracionTest {
         when(senTxClient.sendTx(any())).thenReturn(respuestaGestoPago("01", "Operacion realizada con exito"));
 
         String operacionId = iniciarCompraYObtenerOperacion(cliente);
-        MvcResult resultado = confirmar(cliente, operacionId, ultimoPinEnviado());
+        MvcResult resultado = confirmar(cliente, operacionId, codigoApp(cliente));
 
         assertThat(resultado.getResponse().getStatus()).isEqualTo(200);
         assertThat(leer(resultado).path("numeroAutorizacion").asText()).isEqualTo("100076595");
@@ -336,7 +383,7 @@ class CompraIntegracionTest {
     }
 
     @Test
-    void comprar_conCuentaDeOtroCliente_responde403YNoMandaPin() throws Exception {
+    void comprar_conCuentaDeOtroCliente_responde403() throws Exception {
         ClienteDePrueba victima = registrarClienteConSaldo("500.00");
         ClienteDePrueba atacante = registrarClienteConSaldo("500.00");
 
@@ -345,8 +392,6 @@ class CompraIntegracionTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(cuerpoCompra(victima.numeroCuenta(), "100")))
                 .andExpect(status().isForbidden());
-
-        verify(mailService, never()).enviarCodigoVerificacion(anyString(), anyString());
     }
 
     @Test
@@ -391,7 +436,7 @@ class CompraIntegracionTest {
     void confirmar_conPinIncorrecto_responde401YNoLlamaAGestoPago() throws Exception {
         ClienteDePrueba cliente = registrarClienteConSaldo("500.00");
         String operacionId = iniciarCompraYObtenerOperacion(cliente);
-        String pinCorrecto = ultimoPinEnviado();
+        String pinCorrecto = codigoApp(cliente);
         String pinIncorrecto = pinCorrecto.equals("000000") ? "111111" : "000000";
 
         MvcResult resultado = confirmar(cliente, operacionId, pinIncorrecto);
@@ -407,7 +452,7 @@ class CompraIntegracionTest {
         when(senTxClient.confirmTx(any())).thenReturn(respuestaGestoPago("01", "Operacion realizada con exito"));
 
         String operacionId = iniciarCompraYObtenerOperacion(cliente);
-        MvcResult resultado = confirmar(cliente, operacionId, ultimoPinEnviado());
+        MvcResult resultado = confirmar(cliente, operacionId, codigoApp(cliente));
 
         assertThat(resultado.getResponse().getStatus()).isEqualTo(200);
         assertThat(saldoActual(cliente.cuentaId())).isEqualByComparingTo("400.00");
@@ -421,7 +466,7 @@ class CompraIntegracionTest {
         long conciliacionesAntes = conciliacionRepository.count();
 
         String operacionId = iniciarCompraYObtenerOperacion(cliente);
-        MvcResult resultado = confirmar(cliente, operacionId, ultimoPinEnviado());
+        MvcResult resultado = confirmar(cliente, operacionId, codigoApp(cliente));
 
         assertThat(resultado.getResponse().getStatus()).isEqualTo(202);
         assertThat(leer(resultado).path("estado").asText()).isEqualTo("PENDIENTE");
@@ -437,7 +482,7 @@ class CompraIntegracionTest {
         when(senTxClient.sendTx(any())).thenThrow(FeignException.Unauthorized.class);
 
         String operacionId = iniciarCompraYObtenerOperacion(cliente);
-        MvcResult resultado = confirmar(cliente, operacionId, ultimoPinEnviado());
+        MvcResult resultado = confirmar(cliente, operacionId, codigoApp(cliente));
 
         String cuerpo = resultado.getResponse().getContentAsString();
         assertThat(resultado.getResponse().getStatus()).isEqualTo(502);
@@ -469,7 +514,7 @@ class CompraIntegracionTest {
             return respuestaGestoPago("01", "Operacion realizada con exito");
         });
         String operacionId = iniciarCompraYObtenerOperacion(cliente);
-        String pin = ultimoPinEnviado();
+        String pin = codigoApp(cliente);
 
         List<Integer> estados = ejecutarEnParalelo(2,
                 () -> confirmar(cliente, operacionId, pin).getResponse().getStatus());
@@ -508,7 +553,7 @@ class CompraIntegracionTest {
                 "Transaccion aplicada anteriormente. Intentar dentro de 15 minutos."));
 
         String operacionId = iniciarCompraYObtenerOperacion(cliente);
-        MvcResult resultado = confirmar(cliente, operacionId, ultimoPinEnviado());
+        MvcResult resultado = confirmar(cliente, operacionId, codigoApp(cliente));
 
         assertThat(resultado.getResponse().getStatus()).isEqualTo(200);
         JsonNode cuerpo = leer(resultado);
@@ -524,16 +569,6 @@ class CompraIntegracionTest {
 
     // ---------- historial, sesiones por dispositivo, deposito y referencias ----------
 
-    private String iniciarSesion(String correo, String dispositivo) throws Exception {
-        MvcResult login = mockMvc.perform(post("/login")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"correoElectronico\":\"" + correo + "\",\"password\":\"contrasena123\","
-                                + "\"dispositivo\":\"" + dispositivo + "\"}"))
-                .andExpect(status().isOk())
-                .andReturn();
-        return leer(login).path("jwt").asText();
-    }
-
     private String correoDelUltimoCliente() {
         return "integracion" + SECUENCIA.get() + "@correo.com";
     }
@@ -543,7 +578,7 @@ class CompraIntegracionTest {
         ClienteDePrueba cliente = registrarClienteConSaldo("500.00");
         when(senTxClient.sendTx(any())).thenReturn(respuestaGestoPago("01", "Operacion realizada con exito"));
         String operacionId = iniciarCompraYObtenerOperacion(cliente);
-        MvcResult pago = confirmar(cliente, operacionId, ultimoPinEnviado());
+        MvcResult pago = confirmar(cliente, operacionId, codigoApp(cliente));
         int pagoId = leer(pago).path("pagoId").asInt();
 
         mockMvc.perform(get("/compras").header("Authorization", "Bearer " + cliente.token()))
@@ -572,12 +607,12 @@ class CompraIntegracionTest {
     void historial_pagoRechazadoYPagoSinConfirmar_quedanConSuEstado() throws Exception {
         ClienteDePrueba cliente = registrarClienteConSaldo("500.00");
         when(senTxClient.sendTx(any())).thenReturn(respuestaGestoPago("02", "Saldo insuficiente"));
-        confirmar(cliente, iniciarCompraYObtenerOperacion(cliente), ultimoPinEnviado());
+        confirmar(cliente, iniciarCompraYObtenerOperacion(cliente), codigoApp(cliente));
 
         when(senTxClient.sendTx(any())).thenThrow(RetryableException.class);
         when(senTxClient.confirmTx(any())).thenThrow(RetryableException.class);
         ClienteDePrueba otro = registrarClienteConSaldo("500.00");
-        confirmar(otro, iniciarCompraYObtenerOperacion(otro), ultimoPinEnviado());
+        confirmar(otro, iniciarCompraYObtenerOperacion(otro), codigoApp(otro));
 
         mockMvc.perform(get("/compras").header("Authorization", "Bearer " + cliente.token()))
                 .andExpect(jsonPath("$[0].estado").value("RECHAZADO"))
@@ -587,46 +622,63 @@ class CompraIntegracionTest {
     }
 
     @Test
-    void sesiones_webYMovilFuncionanALaVezYSeAvisaDelNuevoInicio() throws Exception {
+    void sesiones_iniciarEnElMovilCierraLaWebYLeDiceElMotivo() throws Exception {
         ClienteDePrueba cliente = registrarClienteConSaldo("10.00");
-        String tokenWeb = cliente.token();
-        String tokenMovil = iniciarSesion(correoDelUltimoCliente(), "MOVIL");
+        String tokenMovil = iniciarSesion(correoDelUltimoCliente(), "MOVIL", cliente.secreto()).jwt();
 
         verify(mailService).enviarAlertaInicioSesion(eq(correoDelUltimoCliente()), eq("MOVIL"), any());
-        mockMvc.perform(get("/compras").header("Authorization", "Bearer " + tokenWeb)).andExpect(status().isOk());
-        mockMvc.perform(get("/compras").header("Authorization", "Bearer " + tokenMovil)).andExpect(status().isOk());
-
-        mockMvc.perform(get("/login/sesiones").header("Authorization", "Bearer " + tokenWeb))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(2))
-                .andExpect(jsonPath("$[?(@.dispositivo == 'WEB')].actual").value(true))
-                .andExpect(jsonPath("$[?(@.dispositivo == 'MOVIL')].actual").value(false));
-    }
-
-    @Test
-    void sesiones_cerrarLaMovilNoCierraLaWeb() throws Exception {
-        ClienteDePrueba cliente = registrarClienteConSaldo("10.00");
-        String tokenMovil = iniciarSesion(correoDelUltimoCliente(), "MOVIL");
-        Integer clienteId = cuentaRepository.findById(cliente.cuentaId()).orElseThrow().getCliente().getId();
-
-        mockMvc.perform(post("/login/" + clienteId + "/cerrar").header("Authorization", "Bearer " + tokenMovil))
-                .andExpect(status().isNoContent());
-
-        mockMvc.perform(get("/compras").header("Authorization", "Bearer " + tokenMovil))
-                .andExpect(status().isUnauthorized());
         mockMvc.perform(get("/compras").header("Authorization", "Bearer " + cliente.token()))
-                .andExpect(status().isOk());
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.mensaje").value(org.hamcrest.Matchers.containsString("otro dispositivo")));
+        mockMvc.perform(get("/login/sesiones").header("Authorization", "Bearer " + tokenMovil))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].dispositivo").value("MOVIL"));
     }
 
     @Test
     void sesiones_volverAEntrarEnElMismoDispositivoInvalidaElTokenAnterior() throws Exception {
         ClienteDePrueba cliente = registrarClienteConSaldo("10.00");
-        String tokenWebNuevo = iniciarSesion(correoDelUltimoCliente(), "WEB");
+        String tokenWebNuevo = iniciarSesion(correoDelUltimoCliente(), "WEB", cliente.secreto()).jwt();
 
         mockMvc.perform(get("/compras").header("Authorization", "Bearer " + cliente.token()))
                 .andExpect(status().isUnauthorized());
         mockMvc.perform(get("/compras").header("Authorization", "Bearer " + tokenWebNuevo))
                 .andExpect(status().isOk());
+    }
+
+    @Test
+    void sesiones_cerrarSesionInvalidaElToken() throws Exception {
+        ClienteDePrueba cliente = registrarClienteConSaldo("10.00");
+
+        mockMvc.perform(post("/login/" + cliente.clienteId() + "/cerrar")
+                        .header("Authorization", "Bearer " + cliente.token()))
+                .andExpect(status().isNoContent());
+        mockMvc.perform(get("/compras").header("Authorization", "Bearer " + cliente.token()))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void login_primeraVez_mandaElQrYConCodigoIncorrectoNoEntrega() throws Exception {
+        int n = SECUENCIA.incrementAndGet();
+        String correo = "integracion" + n + "@correo.com";
+        mockMvc.perform(post("/clientes").contentType(MediaType.APPLICATION_JSON)
+                        .content(cuerpoRegistro(n, correo, "Centro")))
+                .andExpect(status().isCreated());
+
+        MvcResult paso1 = mockMvc.perform(post("/login").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"correoElectronico\":\"" + correo + "\",\"password\":\"contrasena123\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.paso").value("CONFIGURAR_2FA"))
+                .andExpect(jsonPath("$.jwt").doesNotExist())
+                .andExpect(jsonPath("$.qr").value(org.hamcrest.Matchers.startsWith("data:image/png;base64,")))
+                .andExpect(jsonPath("$.uriOtpauth").value(org.hamcrest.Matchers.startsWith("otpauth://totp/GestoPago")))
+                .andReturn();
+
+        mockMvc.perform(post("/login/2fa").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"tokenTemporal\":\"" + leer(paso1).path("tokenTemporal").asText()
+                                + "\",\"codigo\":\"000000\"}"))
+                .andExpect(status().isUnauthorized());
     }
 
     @Test
@@ -638,24 +690,81 @@ class CompraIntegracionTest {
     }
 
     @Test
-    void deposito_sumaAlSaldoDeLaCuentaPropiaYRechazaCuentasAjenas() throws Exception {
-        ClienteDePrueba cliente = registrarClienteConSaldo("100.00");
-        ClienteDePrueba otro = registrarClienteConSaldo("100.00");
-        String cuerpo = "{\"numeroCuenta\":\"" + cliente.numeroCuenta() + "\",\"monto\":250.50}";
+    void registro_abreLaCuentaConSaldoInicialDe5000() throws Exception {
+        int n = SECUENCIA.incrementAndGet();
+        MvcResult registro = mockMvc.perform(post("/clientes").contentType(MediaType.APPLICATION_JSON)
+                        .content(cuerpoRegistro(n, "integracion" + n + "@correo.com", "Centro")))
+                .andExpect(status().isCreated())
+                .andReturn();
+        Cuenta cuenta = cuentaRepository.findByNumeroCuenta(
+                leer(registro).path("cuenta").path("numeroCuenta").asText()).orElseThrow();
 
-        mockMvc.perform(post("/cuentas/depositos").header("Authorization", "Bearer " + cliente.token())
-                        .contentType(MediaType.APPLICATION_JSON).content(cuerpo))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.saldoActual").value(350.50));
-        assertThat(saldoActual(cliente.cuentaId())).isEqualByComparingTo("350.50");
+        assertThat(saldoActual(cuenta.getId())).isEqualByComparingTo("5000.00");
+    }
 
-        mockMvc.perform(post("/cuentas/depositos").header("Authorization", "Bearer " + otro.token())
-                        .contentType(MediaType.APPLICATION_JSON).content(cuerpo))
-                .andExpect(status().isForbidden());
-        mockMvc.perform(post("/cuentas/depositos").header("Authorization", "Bearer " + cliente.token())
+    // ---------- perfil ----------
+
+    @Test
+    void perfil_cambiaDomicilioEmpleoYTelefonosDelClienteDelToken() throws Exception {
+        ClienteDePrueba cliente = registrarClienteConSaldo("10.00");
+        String autorizacion = "Bearer " + cliente.token();
+
+        mockMvc.perform(put("/perfil/domicilio").header("Authorization", autorizacion)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"numeroCuenta\":\"" + cliente.numeroCuenta() + "\",\"monto\":0}"))
-                .andExpect(status().isBadRequest());
+                        .content("{\"calle\":\"Hidalgo\",\"numeroExterior\":\"5\",\"colonia\":\"San Cristóbal\","
+                                + "\"municipio\":\"x\",\"estado\":\"x\",\"codigoPostal\":\"37800\",\"pais\":\"México\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.domicilio.calle").value("Hidalgo"))
+                .andExpect(jsonPath("$.domicilio.colonia").value("San Cristóbal"))
+                .andExpect(jsonPath("$.domicilio.estado").value("Guanajuato"));
+
+        mockMvc.perform(put("/perfil/empleo").header("Authorization", autorizacion)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"ocupacionId\":2,\"empresa\":\"Otra SA\",\"rangoIngresoId\":3}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ocupacion").value("Estudiante"))
+                .andExpect(jsonPath("$.empresa").value("Otra SA"))
+                .andExpect(jsonPath("$.rangoIngreso").value("Más de $50,000"));
+
+        mockMvc.perform(put("/perfil/contacto").header("Authorization", autorizacion)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"telefonoMovil\":\"5511112222\",\"telefonoAlternativo\":null}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.telefonoMovil").value("5511112222"));
+
+        mockMvc.perform(put("/perfil/empleo").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"ocupacionId\":2,\"empresa\":\"x\",\"rangoIngresoId\":3}"))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void perfil_cambiarCorreoYContrasena_pidenElCodigoDeLaApp() throws Exception {
+        ClienteDePrueba cliente = registrarClienteConSaldo("10.00");
+        String autorizacion = "Bearer " + cliente.token();
+        int n = SECUENCIA.incrementAndGet();
+        String nuevo = "nuevo" + n + "@correo.com";
+
+        mockMvc.perform(put("/perfil/correo").header("Authorization", autorizacion)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"correoElectronico\":\"" + nuevo + "\",\"codigo\":\"000000\"}"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(put("/perfil/correo").header("Authorization", autorizacion)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"correoElectronico\":\"" + nuevo + "\",\"codigo\":\"" + codigoApp(cliente) + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.correoElectronico").value(nuevo));
+
+        mockMvc.perform(put("/perfil/password").header("Authorization", autorizacion)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"passwordActual\":\"contrasena123\",\"passwordNueva\":\"otraClave456\","
+                                + "\"codigo\":\"" + codigoApp(cliente) + "\"}"))
+                .andExpect(status().isNoContent());
+
+        // Ya entra con el correo y la contrasena nuevos.
+        mockMvc.perform(post("/login").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"correoElectronico\":\"" + nuevo + "\",\"password\":\"otraClave456\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.paso").value("CODIGO_2FA"));
     }
 
     @Test
@@ -783,6 +892,31 @@ class CompraIntegracionTest {
                         .content(cuerpoRegistro(n, "integracion" + n + "@correo", "Centro")))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.mensaje").value(org.hamcrest.Matchers.containsString("dominio completo")));
+    }
+
+    @Test
+    void validaciones_avisanSiElCorreoLaCurpOElRfcYaEstanRegistrados() throws Exception {
+        registrarClienteConSaldo("10.00");
+        int n = SECUENCIA.get();
+        char letra = (char) ('A' + (n % 26));
+        int digito = n % 10;
+
+        mockMvc.perform(post("/validaciones/correo").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"correo\":\"" + correoDelUltimoCliente() + "\"}"))
+                .andExpect(jsonPath("$.valido").value(false))
+                .andExpect(jsonPath("$.mensaje").value(org.hamcrest.Matchers.containsString("ya esta registrado")));
+        mockMvc.perform(post("/validaciones/curp").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"valor\":\"AEXX990101HDFXYZ" + letra + digito + "\"}"))
+                .andExpect(jsonPath("$.valido").value(false));
+        mockMvc.perform(post("/validaciones/rfc").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"valor\":\"AEXX990101X" + letra + digito + "\"}"))
+                .andExpect(jsonPath("$.valido").value(false));
+        mockMvc.perform(post("/validaciones/curp").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"valor\":\"PEMP020510HDFRNDA3\"}"))
+                .andExpect(jsonPath("$.valido").value(true));
+        mockMvc.perform(post("/validaciones/rfc").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"valor\":\"XYZ\"}"))
+                .andExpect(jsonPath("$.valido").value(false));
     }
 
     @Test

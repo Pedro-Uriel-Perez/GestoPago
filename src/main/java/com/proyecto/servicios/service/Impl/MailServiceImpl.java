@@ -59,28 +59,6 @@ public class MailServiceImpl implements MailService {
         this.mailSender = mailSender;
     }
 
-    @Override
-    public void enviarCodigoVerificacion(String destinatario, String codigo) {
-        String texto = "Tu codigo de verificacion es: " + codigo
-                + "\n\nEste codigo es valido por 5 minutos. Si no solicitaste esta operacion, ignora este correo.";
-
-        String contenido = parrafo("Usa este código para confirmar tu pago en GestoPago:")
-                + """
-                <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:24px 0;">
-                  <tr>
-                    <td style="background:#1A1D23;border:1px solid #2A2E36;border-radius:16px;padding:18px 28px;
-                               font-family:'Courier New',monospace;font-size:36px;font-weight:700;
-                               letter-spacing:10px;color:#C8F25A;">%s</td>
-                  </tr>
-                </table>
-                """.formatted(codigo)
-                + parrafo("El código vence en <strong style=\"color:#F2F4F7;\">5 minutos</strong>.")
-                + nota("Si no solicitaste esta operación, ignora este correo. Nadie de GestoPago te pedirá este código.");
-
-        enviar(destinatario, "Codigo de verificacion GestoPago", "Confirma tu pago", contenido, texto);
-        log.info("Codigo de verificacion enviado por correo");
-    }
-
     /**
      * @Async: el aviso es informativo y no debe retrasar el inicio de
      * sesion; se manda en otro hilo. Si el envio falla, Spring lo deja en el
@@ -95,10 +73,10 @@ public class MailServiceImpl implements MailService {
 
         String texto = "Se inicio sesion en tu cuenta desde " + origen + " el "
                 + cuando + " (hora del centro de Mexico)."
-                + "\n\nTu otra sesion sigue activa. Si no fuiste tu, cambia tu contrasena"
-                + " y cierra las sesiones abiertas.";
+                + "\n\nPor seguridad cerramos la sesion que tenias abierta en tu otro dispositivo"
+                + " (solo puede haber una a la vez). Si no fuiste tu, cambia tu contrasena desde tu perfil.";
 
-        String contenido = parrafo("Se inició sesión en tu cuenta mientras tenías otra sesión abierta.")
+        String contenido = parrafo("Se inició sesión en tu cuenta desde otro dispositivo.")
                 + """
                 <table role="presentation" width="100%%" cellpadding="0" cellspacing="0" border="0"
                        style="margin:24px 0;background:#1A1D23;border:1px solid #2A2E36;border-radius:16px;">
@@ -110,8 +88,9 @@ public class MailServiceImpl implements MailService {
                   </td></tr>
                 </table>
                 """.formatted(capitalizar(origenConAcentos), cuando)
-                + parrafo("Tu otra sesión sigue activa, puedes usar las dos a la vez.")
-                + nota("¿No fuiste tú? Cambia tu contraseña y cierra las sesiones abiertas desde tu perfil.");
+                + parrafo("Por seguridad cerramos la sesión que tenías abierta en tu otro dispositivo: "
+                        + "solo puede haber una sesión a la vez.")
+                + nota("¿No fuiste tú? Cambia tu contraseña desde tu perfil.");
 
         enviar(destinatario, "Nuevo inicio de sesion en tu cuenta GestoPago", "Nuevo inicio de sesión", contenido, texto);
         log.info("Alerta de inicio de sesion enviada por correo. dispositivo={}", dispositivo);
