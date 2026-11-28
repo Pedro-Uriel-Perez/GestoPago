@@ -1,11 +1,12 @@
 package com.proyecto.servicios.entity.clientes;
 
 import com.proyecto.servicios.config.ZonaHoraria;
+import com.proyecto.servicios.entity.catalogos.Ocupacion;
+import com.proyecto.servicios.entity.catalogos.RangoIngreso;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
 
-import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 
@@ -65,14 +66,17 @@ public class Cliente {
     @Column(name = "telefono_alternativo", columnDefinition = "TEXT")
     private String telefonoAlternativo;
 
-    @Column(name = "ocupacion", nullable = false, columnDefinition = "TEXT")
-    private String ocupacion;
+    /** EAGER por la misma razon que nacionalidad: catalogo chico. */
+    @ManyToOne(fetch = FetchType.EAGER)
+    @JoinColumn(name = "ocupacion_id", nullable = false)
+    private Ocupacion ocupacion;
 
     @Column(name = "empresa", nullable = false, columnDefinition = "TEXT")
     private String empresa;
 
-    @Column(name = "ingreso_mensual", nullable = false, precision = 12, scale = 2)
-    private BigDecimal ingresoMensual;
+    @ManyToOne(fetch = FetchType.EAGER)
+    @JoinColumn(name = "rango_ingreso_id", nullable = false)
+    private RangoIngreso rangoIngreso;
 
     @Column(name = "activo", nullable = false)
     private Boolean activo = true;

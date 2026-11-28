@@ -4,7 +4,6 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
-import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 
@@ -28,9 +27,11 @@ public class ClienteResponse {
     private String correoElectronico;
     private String telefonoMovil;
     private String telefonoAlternativo;
+    private Integer ocupacionId;
     private String ocupacion;
     private String empresa;
-    private BigDecimal ingresoMensual;
+    private Integer rangoIngresoId;
+    private String rangoIngreso;
     private Boolean activo;
     private LocalDateTime fechaRegistro;
     private LocalDateTime fechaActualizacion;

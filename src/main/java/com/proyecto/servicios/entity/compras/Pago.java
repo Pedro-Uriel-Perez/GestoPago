@@ -1,7 +1,9 @@
 package com.proyecto.servicios.entity.compras;
 
 import com.proyecto.servicios.config.ZonaHoraria;
+import com.proyecto.servicios.security.AesStringConverter;
 import jakarta.persistence.Column;
+import jakarta.persistence.Convert;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
@@ -77,6 +79,35 @@ public class Pago {
 
     @Column(name = "mensaje", columnDefinition = "TEXT")
     private String mensaje;
+
+    // --- Datos del comprobante (V18) ---
+
+    /** Identificador unico de la transaccion que se le mando a GestoPago. */
+    @Column(name = "upc", length = 40)
+    private String upc;
+
+    /** Hora local enviada a GestoPago (yyyyMMddHHmmss). */
+    @Column(name = "hora_local", length = 14)
+    private String horaLocal;
+
+    @Column(name = "unidad", columnDefinition = "TEXT")
+    private String unidad;
+
+    /** Codigo del dispositivo (terminal) registrado en GestoPago. */
+    @Column(name = "dispositivo", columnDefinition = "TEXT")
+    private String dispositivo;
+
+    @Column(name = "comision", columnDefinition = "TEXT")
+    private String comision;
+
+    /** PIN/codigo que GestoPago entrega en tarjetas de regalo y suscripciones. */
+    @Convert(converter = AesStringConverter.class)
+    @Column(name = "codigo_canje", columnDefinition = "TEXT")
+    private String codigoCanje;
+
+    /** Leyenda de aclaraciones del producto, copiada del catalogo al pagar. */
+    @Column(name = "leyenda", columnDefinition = "TEXT")
+    private String leyenda;
 
     @Column(name = "fecha", nullable = false, updatable = false)
     private LocalDateTime fecha;

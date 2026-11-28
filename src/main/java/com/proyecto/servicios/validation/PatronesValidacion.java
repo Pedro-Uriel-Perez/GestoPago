@@ -16,6 +16,16 @@ public final class PatronesValidacion {
 
     public static final String NUMERO_CUENTA = "^\\d{10}$";
 
+    /**
+     * Correo con dominio completo: @Email por si solo acepta "ana@empresa"
+     * (sin ".com"); aqui se exige al menos un punto y una terminacion de 2
+     * o mas letras. Que el dominio exista lo revisa VerificadorCorreo.
+     */
+    public static final String CORREO = "^[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}$";
+
+    /** De 5 a 10 digitos (en Mexico son 5; hasta 10 para otros paises). */
+    public static final String CODIGO_POSTAL = "^\\d{5,10}$";
+
     private PatronesValidacion() {
     }
 }

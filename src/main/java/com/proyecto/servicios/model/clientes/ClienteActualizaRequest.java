@@ -1,12 +1,11 @@
 package com.proyecto.servicios.model.clientes;
 
+import com.proyecto.servicios.validation.PatronesValidacion;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-
-import java.math.BigDecimal;
 
 /**
  * DTO de actualizacion: a proposito NO incluye curp ni rfc (no se pueden
@@ -19,11 +18,11 @@ import java.math.BigDecimal;
 public class ClienteActualizaRequest {
 
     @NotBlank(message = "El nombre es obligatorio")
-    @Size(min = 2, max = 50, message = "El nombre debe tener entre 2 y 50 caracteres")
+    @Size(min = 2, max = 64, message = "El nombre debe tener entre 2 y 64 caracteres")
     @Pattern(regexp = "^[\\p{L} ]+$", message = "El nombre solo puede contener letras y espacios")
     private String nombre;
 
-    @Size(min = 2, max = 50, message = "El segundo nombre debe tener entre 2 y 50 caracteres")
+    @Size(min = 2, max = 64, message = "El segundo nombre debe tener entre 2 y 64 caracteres")
     @Pattern(regexp = "^[\\p{L} ]*$", message = "El segundo nombre solo puede contener letras y espacios")
     private String segundoNombre;
 
@@ -52,6 +51,8 @@ public class ClienteActualizaRequest {
 
     @NotBlank(message = "El correo electronico es obligatorio")
     @Email(message = "El correo electronico no tiene un formato valido")
+    @Pattern(regexp = PatronesValidacion.CORREO,
+            message = "El correo electronico debe tener un dominio completo (ej. nombre@gmail.com)")
     @Size(max = 100, message = "El correo electronico no puede exceder 100 caracteres")
     private String correoElectronico;
 
@@ -62,15 +63,16 @@ public class ClienteActualizaRequest {
     @Pattern(regexp = "^\\d{10}$", message = "El telefono alternativo debe contener exactamente 10 digitos")
     private String telefonoAlternativo;
 
-    @NotBlank(message = "La ocupacion es obligatoria")
-    private String ocupacion;
+    /** Id del catalogo GET /catalogos/ocupaciones. */
+    @NotNull(message = "La ocupacion es obligatoria")
+    private Integer ocupacionId;
 
     @NotBlank(message = "La empresa es obligatoria")
     private String empresa;
 
-    @NotNull(message = "El ingreso mensual es obligatorio")
-    @DecimalMin(value = "0.01", message = "El ingreso mensual debe ser mayor a cero")
-    private BigDecimal ingresoMensual;
+    /** Id del catalogo GET /catalogos/rangos-ingreso. */
+    @NotNull(message = "El rango de ingreso mensual es obligatorio")
+    private Integer rangoIngresoId;
 
     @NotNull(message = "El domicilio es obligatorio")
     @Valid

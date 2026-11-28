@@ -1,7 +1,9 @@
 package com.proyecto.servicios.model.clientes;
 
+import com.proyecto.servicios.validation.PatronesValidacion;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
@@ -12,6 +14,7 @@ import lombok.Setter;
 public class DomicilioRequest {
 
     @NotBlank(message = "La calle es obligatoria")
+    @Size(min = 3, max = 63, message = "La calle debe tener entre 3 y 63 caracteres")
     private String calle;
 
     @NotBlank(message = "El numero exterior es obligatorio")
@@ -19,6 +22,11 @@ public class DomicilioRequest {
 
     private String numeroInterior;
 
+    /**
+     * En Mexico debe ser una de las colonias del codigo postal segun el
+     * catalogo de Correos de Mexico (GET /catalogos/codigos-postales/{cp});
+     * municipio y estado se toman de ese mismo catalogo.
+     */
     @NotBlank(message = "La colonia es obligatoria")
     private String colonia;
 
@@ -29,7 +37,7 @@ public class DomicilioRequest {
     private String estado;
 
     @NotBlank(message = "El codigo postal es obligatorio")
-    @Pattern(regexp = "^\\d{5}$", message = "El codigo postal debe contener exactamente 5 digitos")
+    @Pattern(regexp = PatronesValidacion.CODIGO_POSTAL, message = "El codigo postal debe tener de 5 a 10 digitos")
     private String codigoPostal;
 
     @NotBlank(message = "El pais es obligatorio")

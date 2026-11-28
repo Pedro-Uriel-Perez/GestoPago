@@ -15,10 +15,13 @@ import com.proyecto.servicios.repositorys.clientes.ClienteRepository;
 import com.proyecto.servicios.repositorys.clientes.CuentaRepository;
 import com.proyecto.servicios.repositorys.clientes.DomicilioRepository;
 import com.proyecto.servicios.repositorys.clientes.SaldoRepository;
+import com.proyecto.servicios.model.catalogos.CorreoVerificadoResponse;
+import com.proyecto.servicios.service.CatalogoService;
 import com.proyecto.servicios.service.ClienteService;
 import com.proyecto.servicios.service.CuentaService;
 import com.proyecto.servicios.service.LoginService;
 import com.proyecto.servicios.service.NacionalidadService;
+import com.proyecto.servicios.service.VerificadorCorreo;
 import com.proyecto.servicios.specification.ClienteSpecifications;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -44,6 +47,8 @@ public class ClienteServiceImpl implements ClienteService {
     private final CuentaService cuentaService;
     private final LoginService loginService;
     private final NacionalidadService nacionalidadService;
+    private final CatalogoService catalogoService;
+    private final VerificadorCorreo verificadorCorreo;
     private final SecureRandom generadorAleatorio = new SecureRandom();
 
     public ClienteServiceImpl(ClienteRepository clienteRepository,
@@ -53,7 +58,9 @@ public class ClienteServiceImpl implements ClienteService {
                                ClienteMapper clienteMapper,
                                CuentaService cuentaService,
                                LoginService loginService,
-                               NacionalidadService nacionalidadService) {
+                               NacionalidadService nacionalidadService,
+                               CatalogoService catalogoService,
+                               VerificadorCorreo verificadorCorreo) {
         this.clienteRepository = clienteRepository;
         this.domicilioRepository = domicilioRepository;
         this.cuentaRepository = cuentaRepository;
@@ -62,6 +69,8 @@ public class ClienteServiceImpl implements ClienteService {
         this.clienteMapper = clienteMapper;
         this.cuentaService = cuentaService;
         this.nacionalidadService = nacionalidadService;
+        this.catalogoService = catalogoService;
+        this.verificadorCorreo = verificadorCorreo;
     }
 
     @Override
@@ -70,9 +79,13 @@ public class ClienteServiceImpl implements ClienteService {
         log.info("Registrando nuevo cliente. correo={}", request.getCorreoElectronico());
 
         validarUnicidad(request.getCurp(), request.getRfc(), request.getCorreoElectronico());
+        exigirCorreoValido(request.getCorreoElectronico());
+        catalogoService.validarDomicilio(request.getDomicilio());
 
         Cliente clienteMapeado = clienteMapper.toEntity(request);
         clienteMapeado.setNacionalidad(nacionalidadService.buscarPorId(request.getNacionalidadId()));
+        clienteMapeado.setOcupacion(catalogoService.buscarOcupacion(request.getOcupacionId()));
+        clienteMapeado.setRangoIngreso(catalogoService.buscarRangoIngreso(request.getRangoIngresoId()));
         Cliente cliente = clienteRepository.save(clienteMapeado);
 
         Domicilio domicilio = clienteMapper.toEntity(request.getDomicilio());
@@ -149,9 +162,17 @@ public class ClienteServiceImpl implements ClienteService {
                     throw new NegocioException(HttpStatus.CONFLICT,
                             "Ya existe un cliente registrado con el correo " + request.getCorreoElectronico());
                 });
+        // Solo si cambia: un cliente antiguo con un dominio que ya no existe
+        // debe poder actualizar sus demas datos.
+        if (!request.getCorreoElectronico().equalsIgnoreCase(cliente.getCorreoElectronico())) {
+            exigirCorreoValido(request.getCorreoElectronico());
+        }
+        catalogoService.validarDomicilio(request.getDomicilio());
 
         clienteMapper.actualizarEntity(request, cliente);
         cliente.setNacionalidad(nacionalidadService.buscarPorId(request.getNacionalidadId()));
+        cliente.setOcupacion(catalogoService.buscarOcupacion(request.getOcupacionId()));
+        cliente.setRangoIngreso(catalogoService.buscarRangoIngreso(request.getRangoIngresoId()));
         clienteRepository.save(cliente);
 
         Domicilio domicilio = domicilioRepository.findByClienteId(id)
@@ -207,6 +228,13 @@ public class ClienteServiceImpl implements ClienteService {
                     throw new NegocioException(HttpStatus.CONFLICT,
                             "Ya existe un cliente registrado con el correo " + correo);
                 });
+    }
+
+    private void exigirCorreoValido(String correo) {
+        CorreoVerificadoResponse verificacion = verificadorCorreo.verificar(correo);
+        if (!verificacion.valido()) {
+            throw new NegocioException(HttpStatus.BAD_REQUEST, verificacion.mensaje());
+        }
     }
 
     private Cliente buscarPorId(Integer id) {

@@ -18,6 +18,12 @@ import com.proyecto.servicios.repositorys.clientes.SaldoRepository;
 import com.proyecto.servicios.service.CuentaService;
 import com.proyecto.servicios.service.LoginService;
 import com.proyecto.servicios.service.NacionalidadService;
+import com.proyecto.servicios.service.CatalogoService;
+import com.proyecto.servicios.service.VerificadorCorreo;
+import com.proyecto.servicios.entity.catalogos.Ocupacion;
+import com.proyecto.servicios.entity.catalogos.RangoIngreso;
+import com.proyecto.servicios.model.catalogos.CorreoVerificadoResponse;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
@@ -62,8 +68,82 @@ class ClienteServiceImplTest {
     @Mock
     private NacionalidadService nacionalidadService;
 
+    @Mock
+    private CatalogoService catalogoService;
+
+    @Mock
+    private VerificadorCorreo verificadorCorreo;
+
     @InjectMocks
     private ClienteServiceImpl clienteService;
+
+    @BeforeEach
+    void correoConDominioValido() {
+        lenient().when(verificadorCorreo.verificar(any())).thenReturn(CorreoVerificadoResponse.aceptado("Correo valido"));
+    }
+
+    @Test
+    void crearCliente_asignaOcupacionYRangoDelCatalogoYValidaElDomicilio() {
+        ClienteRequest request = new ClienteRequest();
+        request.setCurp("CURP-NUEVA");
+        request.setRfc("RFC-NUEVO");
+        request.setCorreoElectronico("nuevo@correo.com");
+        request.setPassword("contrasena123");
+        request.setNacionalidadId(1);
+        request.setOcupacionId(5);
+        request.setRangoIngresoId(2);
+        request.setDomicilio(new DomicilioRequest());
+        Ocupacion ocupacion = new Ocupacion();
+        RangoIngreso rango = new RangoIngreso();
+        Cliente clienteMapeado = new Cliente();
+        Cliente guardado = clienteConId(9);
+        when(clienteMapper.toEntity(request)).thenReturn(clienteMapeado);
+        when(catalogoService.buscarOcupacion(5)).thenReturn(ocupacion);
+        when(catalogoService.buscarRangoIngreso(2)).thenReturn(rango);
+        when(clienteRepository.save(clienteMapeado)).thenReturn(guardado);
+        when(clienteMapper.toEntity(request.getDomicilio())).thenReturn(new Domicilio());
+        respuestaArmadaPara(guardado);
+
+        clienteService.crearCliente(request);
+
+        assertThat(clienteMapeado.getOcupacion()).isSameAs(ocupacion);
+        assertThat(clienteMapeado.getRangoIngreso()).isSameAs(rango);
+        verify(catalogoService).validarDomicilio(request.getDomicilio());
+        verify(verificadorCorreo).verificar("nuevo@correo.com");
+    }
+
+    @Test
+    void crearCliente_conDominioDeCorreoInexistente_lanza400SinGuardarNada() {
+        ClienteRequest request = new ClienteRequest();
+        request.setCurp("CURP-NUEVA");
+        request.setRfc("RFC-NUEVO");
+        request.setCorreoElectronico("ana@gmial.con");
+        when(verificadorCorreo.verificar("ana@gmial.con"))
+                .thenReturn(CorreoVerificadoResponse.rechazado("El dominio gmial.con no existe; revisa tu correo"));
+
+        assertThatThrownBy(() -> clienteService.crearCliente(request))
+                .isInstanceOf(NegocioException.class)
+                .hasFieldOrPropertyWithValue("status", HttpStatus.BAD_REQUEST)
+                .hasMessageContaining("gmial.con");
+
+        verify(clienteRepository, never()).save(any());
+    }
+
+    @Test
+    void actualizarCliente_sinCambiarDeCorreo_noVuelveARevisarElDominio() {
+        Cliente cliente = clienteConId(8);
+        cliente.setCorreoElectronico("NUEVO@correo.com");
+        when(clienteRepository.findById(8)).thenReturn(Optional.of(cliente));
+        when(clienteRepository.findByCorreoElectronico("nuevo@correo.com")).thenReturn(Optional.of(cliente));
+        when(domicilioRepository.findByClienteId(8)).thenReturn(Optional.of(new Domicilio()));
+        when(clienteMapper.toResponse(cliente)).thenReturn(new ClienteResponse());
+        when(cuentaRepository.findByClienteId(8)).thenReturn(Optional.empty());
+
+        clienteService.actualizarCliente(8, actualizacion());
+
+        verify(verificadorCorreo, never()).verificar(any());
+        verify(catalogoService).validarDomicilio(any());
+    }
 
     @Test
     void crearCliente_conDatosUnicos_creaClienteDomicilioCuentaYSaldoInicial() {

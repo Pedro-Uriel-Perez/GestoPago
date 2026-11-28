@@ -9,7 +9,7 @@ import org.springframework.context.annotation.Configuration;
 
 /**
  * Por defecto Jackson acepta numeros/booleanos mandados como string JSON
- * (ej. "ingresoMensual": "19000") y los convierte sin avisar. Eso permite
+ * (ej. "rangoIngresoId": "2") y los convierte sin avisar. Eso permite
  * que datos que deberian ser numericos lleguen como texto sin que ninguna
  * validacion lo note. Se desactiva esa conversion implicita: un numero o
  * booleano entre comillas ahora falla la deserializacion (lo atrapa

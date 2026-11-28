@@ -9,6 +9,8 @@ import com.proyecto.servicios.model.compras.ReferenciaVerificadaResponse;
 import com.proyecto.servicios.model.compras.VerificarReferenciaRequest;
 import com.proyecto.servicios.service.CompraService;
 import jakarta.validation.Valid;
+import com.proyecto.servicios.entity.compras.Pago;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -46,7 +48,10 @@ public class CompraController {
     @PostMapping(value = "/confirmar", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<CompraResultadoResponse> confirmar(@Valid @RequestBody CompraConfirmarRequest request,
                                                              Authentication authentication) {
-        return ResponseEntity.ok(compraService.confirmarCompra(request, clienteIdDe(authentication)));
+        CompraResultadoResponse resultado = compraService.confirmarCompra(request, clienteIdDe(authentication));
+        // 202: GestoPago no confirmo el resultado; el pago queda PENDIENTE.
+        HttpStatus estado = Pago.ESTADO_PENDIENTE.equals(resultado.getEstado()) ? HttpStatus.ACCEPTED : HttpStatus.OK;
+        return ResponseEntity.status(estado).body(resultado);
     }
 
     /**

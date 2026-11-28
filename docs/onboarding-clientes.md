@@ -16,6 +16,8 @@ erDiagram
     CLIENTES ||--o| LOGINS : "tiene"
     CUENTAS ||--o{ SALDOS : "historial"
     NACIONALIDADES ||--o{ CLIENTES : "catalogo de"
+    OCUPACIONES ||--o{ CLIENTES : "catalogo de"
+    RANGOS_INGRESO ||--o{ CLIENTES : "catalogo de"
 
     CLIENTES {
         int id PK
@@ -32,9 +34,9 @@ erDiagram
         text correo_electronico UK
         text telefono_movil
         text telefono_alternativo
-        text ocupacion
+        int ocupacion_id FK
         text empresa
-        numeric ingreso_mensual
+        int rango_ingreso_id FK
         boolean activo
         timestamp fecha_registro
         timestamp fecha_actualizacion
@@ -87,14 +89,41 @@ erDiagram
         int id PK
         text nombre UK
     }
+
+    OCUPACIONES {
+        int id PK
+        text nombre UK
+    }
+
+    RANGOS_INGRESO {
+        int id PK
+        text descripcion UK
+        numeric minimo
+        numeric maximo
+    }
+
+    CODIGOS_POSTALES {
+        int id PK
+        text codigo_postal
+        text asentamiento
+        text tipo_asentamiento
+        text municipio
+        text estado
+        text ciudad
+    }
 ```
+
+`CODIGOS_POSTALES` no tiene FK: `domicilios` guarda el texto de la colonia,
+municipio y estado, y el servicio revisa contra este catálogo al registrar.
 
 ## Script de creación de base de datos
 Migraciones Flyway (`src/main/resources/db/migration/`):
 `V4__create_clientes.sql`, `V5__create_domicilios.sql`,
 `V6__create_cuentas.sql`, `V7__create_saldos.sql`, `V8__create_logins.sql`,
 `V9__add_password_hash_to_logins.sql`,
-`V10__create_nacionalidades_catalogo.sql`.
+`V10__create_nacionalidades_catalogo.sql`,
+`V16__create_ocupaciones_y_rangos_ingreso.sql`,
+`V17__create_codigos_postales.sql`.
 
 ## Decisiones de diseño y por qué
 
@@ -131,6 +160,41 @@ guardar. `ClienteResponse` devuelve ambos: `nacionalidadId` y `nacionalidad`
 segundo lookup solo para mostrar el dato. `GET /nacionalidades` expone el
 catálogo completo — es público (como `POST /clientes`), porque hace falta
 conocer los ids válidos antes de poder registrar un cliente.
+
+### Ocupación, ingreso y código postal desde catálogos (2026-11)
+A pedido del profesor, estos datos ya no se escriben libres:
+
+- **Ocupación**: `ocupaciones(id, nombre)` con 51 profesiones y `Otra`. El
+  cliente manda `ocupacionId`.
+- **Ingreso mensual**: `rangos_ingreso(id, descripcion, minimo, maximo)` en
+  rangos de $5,000: "Menos de $10,000", "$10,000 a $15,000", … ,
+  "Más de $50,000". El cliente manda `rangoIngresoId`; ya no se guarda el
+  monto exacto (`ingreso_mensual` se eliminó). Los clientes que ya existían
+  se pasaron al rango que contiene su ingreso y a la ocupación que empieza
+  igual que la que escribieron ("Ingeniero" → "Ingeniero(a)"); si no
+  coincidía ninguna, quedaron en "Otra".
+- **Código postal y colonia**: catálogo oficial de Correos de México
+  (SEPOMEX, ~160 mil asentamientos). Para un domicilio en México, el código
+  postal debe existir y la colonia debe ser una de las suyas; municipio y
+  estado se guardan como vienen en el catálogo, no como los escribió el
+  cliente. La comparación ignora mayúsculas, acentos y espacios de sobra
+  ("san cristobal" = "San Cristóbal"). Para otro país no se revisa.
+
+  La licencia de Correos de México permite usar el archivo pero no
+  distribuirlo, así que **no está en el repositorio**: al arrancar con la
+  tabla vacía, el backend lo descarga de la página oficial y lo carga en
+  segundo plano (alrededor de 20 segundos). Mientras no termina, el registro
+  acepta el domicilio sin revisar y `GET /catalogos/codigos-postales/{cp}`
+  responde 503.
+
+### Correo con dominio que exista
+`@Email` acepta `ana@empresa` (sin ".com"). Ahora el correo también debe
+tener una terminación de 2 o más letras, y al registrarse (o al cambiar de
+correo) el backend revisa en el DNS que el dominio exista y reciba correos
+(registros MX, o una dirección A/AAAA). Así `ana@gmial.con` se detecta al
+registrarse y no cuando el PIN de una compra nunca llega. Si el DNS no
+responde, el correo se acepta para no bloquear a nadie.
+`CORREO_VERIFICAR_DOMINIO=false` apaga la revisión.
 
 ### `saldos` como historial (1:N), no una columna en `cuentas`
 Cada movimiento de saldo (apertura, depósito, retiro, ajuste) es una fila
@@ -232,16 +296,20 @@ false`, borra el JWT).
 ## Reglas de negocio y validaciones
 Todas las validaciones viven en los DTOs `*Request` (Bean Validation), no en
 el service — igual que el resto del proyecto:
-- Nombre/segundo nombre/apellidos: `@Size(min = 3, max = 50)` + `@Pattern`
-  (solo letras y espacios). El mínimo se subió de 2 a 3 — con 2 se colaban
-  nombres como `"Ca"`.
+- Nombre y segundo nombre: `@Size(min = 2, max = 64)`; apellidos:
+  `@Size(min = 2, max = 50)`; todos con `@Pattern` (solo letras y espacios).
+  Una sola letra ("C") se rechaza.
 - Mayoría de edad: anotación personalizada `@EdadMinima(18)` (con
   `@PastOrPresent` para la fecha no futura).
 - CURP/RFC: `@Pattern` con la expresión regular oficial.
 - Teléfono: `@Pattern` de 10 dígitos exactos.
-- Código postal: `@Pattern` de 5 dígitos exactos.
-- Ingreso mensual: `@DecimalMin("0.01")`, **y además debe llegar como número
-  JSON real**, no como texto (ver "JSON mal formado" abajo).
+- Calle: de 3 a 63 caracteres.
+- Código postal: de 5 a 10 dígitos; en México además debe existir en el
+  catálogo de Correos de México y la colonia debe ser suya (400 si no).
+- Ocupación y rango de ingreso: `ocupacionId` y `rangoIngresoId` deben
+  existir en su catálogo (400 si no). Deben llegar como número JSON real,
+  no como texto (ver "JSON mal formado" abajo).
+- Correo: formato con dominio completo y dominio que exista (ver arriba).
 - Unicidad de CURP/RFC/correo: se valida en el service (no es posible con
   Bean Validation, requiere consultar la base de datos), lanzando
   `NegocioException` con 409 y el mensaje del campo duplicado, resuelta por
@@ -302,6 +370,10 @@ stack trace.
 | POST | `/login` | Verifica correo + contraseña y emite un JWT | No |
 | POST | `/login/{clienteId}/cerrar` | Cierra la sesión manualmente | Sí |
 | GET | `/nacionalidades` | Catálogo de nacionalidades (id + nombre) | No |
+| GET | `/catalogos/ocupaciones` | Catálogo de ocupaciones (id + nombre) | No |
+| GET | `/catalogos/rangos-ingreso` | Rangos de ingreso mensual (id, descripción, mínimo, máximo) | No |
+| GET | `/catalogos/codigos-postales/{cp}` | Estado, municipio y colonias del código postal. 404 si no existe, 503 si el catálogo aún se está cargando | No |
+| POST | `/validaciones/correo` | Body `{"correo": "..."}` → `{"valido": bool, "mensaje": "..."}`. Para avisar mientras se llena el registro | No |
 
 Para probar en Swagger un endpoint que exige JWT: primero `POST /login`,
 copiar el valor de `jwt` de la respuesta, y pegarlo en el botón
@@ -425,6 +497,10 @@ correcto.
 **18. El mismo payload del caso 17, pero con `ingresoMensual: 19000` (número real, sin comillas) → 201**
 Confirma que el fix no afecta el caso correcto, solo rechaza el mal
 formado.
+
+> Nota (2026-11-27): los casos 17 y 18 se hicieron cuando el ingreso era un
+> monto libre. Ahora se manda `rangoIngresoId` (catálogo) y la misma regla
+> aplica: `"rangoIngresoId": "2"` (texto) se rechaza con 400.
 
 **Pruebas unitarias**: 51 pruebas, `./gradlew test` → `BUILD SUCCESSFUL`
 (ver sección "Pruebas unitarias" arriba para el detalle por clase).

@@ -44,4 +44,36 @@ public class PagoResponse {
     private String mensaje;
 
     private LocalDateTime fecha;
+
+    // --- Comprobante ---
+
+    /** Descripcion corta del pago, ej. "Recarga de $10.00 Telcel". */
+    private String concepto;
+
+    /** Codigo de respuesta de GestoPago (01 = exitoso). */
+    private String codigoRespuesta;
+
+    private String upc;
+
+    /** Hora local enviada a GestoPago (yyyyMMddHHmmss). */
+    private String horaLocal;
+
+    private String unidad;
+
+    /** Codigo del dispositivo (terminal) registrado en GestoPago. */
+    private String dispositivo;
+
+    private String comision;
+
+    /** PIN de tarjetas de regalo/suscripciones, si GestoPago lo entrego. */
+    private String codigoCanje;
+
+    /** Leyenda de aclaraciones y quejas del producto. */
+    private String leyenda;
+
+    /** Solo en el detalle: numero de cuenta enmascarado (****1234). */
+    private String cuenta;
+
+    /** Solo en el detalle: nombre del titular. */
+    private String cliente;
 }

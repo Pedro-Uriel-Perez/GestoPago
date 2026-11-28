@@ -3,11 +3,13 @@ package com.proyecto.servicios.integracion;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.proyecto.servicios.client.GestoPagoSenTxClient;
+import com.proyecto.servicios.entity.catalogos.CodigoPostal;
 import com.proyecto.servicios.entity.clientes.Cuenta;
 import com.proyecto.servicios.entity.clientes.Saldo;
 import com.proyecto.servicios.entity.gestopago.GestoPagoProducto;
 import com.proyecto.servicios.model.gestopago.GestoPagoSenTxResponse;
 import com.proyecto.servicios.model.productlist.MensajeExternoDTO;
+import com.proyecto.servicios.repositorys.catalogos.CodigoPostalRepository;
 import com.proyecto.servicios.repositorys.clientes.CuentaRepository;
 import com.proyecto.servicios.repositorys.clientes.SaldoRepository;
 import com.proyecto.servicios.repositorys.compras.ConciliacionPendienteRepository;
@@ -93,6 +95,9 @@ class CompraIntegracionTest {
     @Autowired
     private ConciliacionPendienteRepository conciliacionRepository;
 
+    @Autowired
+    private CodigoPostalRepository codigoPostalRepository;
+
     @MockBean
     private GestoPagoSenTxClient senTxClient;
 
@@ -139,6 +144,11 @@ class CompraIntegracionTest {
         when(redisTemplate.hasKey(anyString())).thenAnswer(inv -> redisEnMemoria.containsKey(inv.<String>getArgument(0)));
         when(redisTemplate.delete(anyString())).thenAnswer(inv -> redisEnMemoria.remove(inv.<String>getArgument(0)) != null);
 
+        if (codigoPostalRepository.findByCodigoPostalOrderByAsentamientoAsc(CP_PRUEBA).isEmpty()) {
+            codigoPostalRepository.save(asentamiento("Centro", "Colonia"));
+            codigoPostalRepository.save(asentamiento("San Cristóbal", "Barrio"));
+        }
+
         if (productoRepository.findByIdProducto(ID_PRODUCTO_RECARGA).isEmpty()) {
             GestoPagoProducto recarga = new GestoPagoProducto();
             recarga.setIdProducto(ID_PRODUCTO_RECARGA);
@@ -154,16 +164,30 @@ class CompraIntegracionTest {
 
     // ---------- helpers ----------
 
+    private static final String CP_PRUEBA = "37800";
+
+    private static CodigoPostal asentamiento(String nombre, String tipo) {
+        CodigoPostal cp = new CodigoPostal();
+        cp.setCodigoPostal(CP_PRUEBA);
+        cp.setAsentamiento(nombre);
+        cp.setTipoAsentamiento(tipo);
+        cp.setMunicipio("Dolores Hidalgo Cuna de la Independencia Nacional");
+        cp.setEstado("Guanajuato");
+        cp.setCiudad("Dolores Hidalgo Cuna de la Independencia Nacional");
+        return cp;
+    }
+
     private record ClienteDePrueba(String numeroCuenta, String token, Integer cuentaId) {
     }
 
     private ClienteDePrueba registrarClienteConSaldo(String saldoInicial) throws Exception {
-        int n = SECUENCIA.incrementAndGet();
+        return registrarClienteConSaldo(saldoInicial, "Centro");
+    }
+
+    private static String cuerpoRegistro(int n, String correo, String colonia) {
         char letra = (char) ('A' + (n % 26));
         int digito = n % 10;
-        String correo = "integracion" + n + "@correo.com";
-
-        String cuerpo = """
+        return """
                 {
                   "nombre": "Integracion",
                   "apellidoPaterno": "Prueba",
@@ -177,15 +201,21 @@ class CompraIntegracionTest {
                   "correoElectronico": "%s",
                   "password": "contrasena123",
                   "telefonoMovil": "55%08d",
-                  "ocupacion": "Ingeniero",
+                  "ocupacionId": 1,
                   "empresa": "Pruebas SA",
-                  "ingresoMensual": 15000,
+                  "rangoIngresoId": 2,
                   "domicilio": {
-                    "calle": "Calle Falsa", "numeroExterior": "123", "colonia": "Centro",
-                    "municipio": "Ciudad", "estado": "Estado", "codigoPostal": "12345", "pais": "Mexico"
+                    "calle": "Calle Falsa", "numeroExterior": "123", "colonia": "%s",
+                    "municipio": "Ciudad", "estado": "Estado", "codigoPostal": "37800", "pais": "Mexico"
                   }
                 }
-                """.formatted(letra, digito, letra, digito, correo, n);
+                """.formatted(letra, digito, letra, digito, correo, n, colonia);
+    }
+
+    private ClienteDePrueba registrarClienteConSaldo(String saldoInicial, String colonia) throws Exception {
+        int n = SECUENCIA.incrementAndGet();
+        String correo = "integracion" + n + "@correo.com";
+        String cuerpo = cuerpoRegistro(n, correo, colonia);
 
         MvcResult registro = mockMvc.perform(post("/clientes")
                         .contentType(MediaType.APPLICATION_JSON).content(cuerpo))
@@ -394,6 +424,8 @@ class CompraIntegracionTest {
         MvcResult resultado = confirmar(cliente, operacionId, ultimoPinEnviado());
 
         assertThat(resultado.getResponse().getStatus()).isEqualTo(202);
+        assertThat(leer(resultado).path("estado").asText()).isEqualTo("PENDIENTE");
+        assertThat(leer(resultado).path("comprobante").path("upc").asText()).hasSize(15);
         assertThat(conciliacionRepository.count()).isEqualTo(conciliacionesAntes + 1);
         assertThat(saldoActual(cliente.cuentaId())).isEqualByComparingTo("500.00");
         assertThat(redisEnMemoria).containsKey("compra:cuenta-activa:" + cliente.cuentaId());
@@ -470,7 +502,7 @@ class CompraIntegracionTest {
     }
 
     @Test
-    void confirmar_gestoPagoRechazaPorDuplicado_responde409ConElMensajeDelProveedor() throws Exception {
+    void confirmar_gestoPagoRechazaPorDuplicado_responde200ConComprobanteRechazado() throws Exception {
         ClienteDePrueba cliente = registrarClienteConSaldo("500.00");
         when(senTxClient.sendTx(any())).thenReturn(respuestaGestoPago("06",
                 "Transaccion aplicada anteriormente. Intentar dentro de 15 minutos."));
@@ -478,8 +510,14 @@ class CompraIntegracionTest {
         String operacionId = iniciarCompraYObtenerOperacion(cliente);
         MvcResult resultado = confirmar(cliente, operacionId, ultimoPinEnviado());
 
-        assertThat(resultado.getResponse().getStatus()).isEqualTo(409);
-        assertThat(leer(resultado).path("mensaje").asText()).contains("aplicada anteriormente");
+        assertThat(resultado.getResponse().getStatus()).isEqualTo(200);
+        JsonNode cuerpo = leer(resultado);
+        assertThat(cuerpo.path("estado").asText()).isEqualTo("RECHAZADO");
+        assertThat(cuerpo.path("mensaje").asText()).contains("aplicada anteriormente");
+        assertThat(cuerpo.path("comprobante").path("codigoRespuesta").asText()).isEqualTo("06");
+        assertThat(cuerpo.path("comprobante").path("concepto").asText()).isEqualTo("Recarga de $100.00 ABIB");
+        assertThat(cuerpo.path("comprobante").path("cuenta").asText()).startsWith("****");
+        verify(mailService).enviarComprobante(eq(correoDelUltimoCliente()), any());
         assertThat(saldoActual(cliente.cuentaId())).isEqualByComparingTo("500.00");
         verify(senTxClient, never()).confirmTx(any());
     }
@@ -670,5 +708,92 @@ class CompraIntegracionTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"idProducto\":272,\"referencia\":\"5610440665\"}"))
                 .andExpect(status().isUnauthorized());
+    }
+
+    // ---------- catalogos del registro ----------
+
+    @Test
+    void catalogos_ocupacionesYRangosDeIngreso_sonPublicos() throws Exception {
+        mockMvc.perform(get("/catalogos/ocupaciones"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].nombre").value("Ingeniero(a)"))
+                .andExpect(jsonPath("$[2].nombre").value("Otra"));
+        mockMvc.perform(get("/catalogos/rangos-ingreso"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].descripcion").value("Menos de $10,000"))
+                .andExpect(jsonPath("$[2].maximo").doesNotExist());
+    }
+
+    @Test
+    void catalogos_codigoPostal_regresaEstadoMunicipioYColonias() throws Exception {
+        mockMvc.perform(get("/catalogos/codigos-postales/37800"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.estado").value("Guanajuato"))
+                .andExpect(jsonPath("$.municipio").value("Dolores Hidalgo Cuna de la Independencia Nacional"))
+                .andExpect(jsonPath("$.colonias.length()").value(2))
+                .andExpect(jsonPath("$.colonias[0].nombre").value("Centro"))
+                .andExpect(jsonPath("$.colonias[0].tipo").value("Colonia"));
+        mockMvc.perform(get("/catalogos/codigos-postales/99999"))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(get("/catalogos/codigos-postales/12"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void registro_tomaColoniaMunicipioYEstadoDelCatalogoDeCodigosPostales() throws Exception {
+        ClienteDePrueba cliente = registrarClienteConSaldo("0", "san cristobal");
+
+        Integer clienteId = cuentaRepository.findByNumeroCuenta(cliente.numeroCuenta()).orElseThrow()
+                .getCliente().getId();
+        mockMvc.perform(get("/clientes/" + clienteId)
+                        .header("Authorization", "Bearer " + cliente.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.domicilio.colonia").value("San Cristóbal"))
+                .andExpect(jsonPath("$.domicilio.municipio").value("Dolores Hidalgo Cuna de la Independencia Nacional"))
+                .andExpect(jsonPath("$.domicilio.estado").value("Guanajuato"))
+                .andExpect(jsonPath("$.ocupacion").value("Ingeniero(a)"))
+                .andExpect(jsonPath("$.rangoIngreso").value("$10,000 a $15,000"));
+    }
+
+    @Test
+    void registro_conColoniaQueNoEsDelCodigoPostal_responde400() throws Exception {
+        int n = SECUENCIA.incrementAndGet();
+        mockMvc.perform(post("/clientes")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(cuerpoRegistro(n, "integracion" + n + "@correo.com", "Colonia Inventada")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.mensaje").value(org.hamcrest.Matchers.containsString("no pertenece")));
+    }
+
+    @Test
+    void registro_conOcupacionQueNoExiste_responde400() throws Exception {
+        int n = SECUENCIA.incrementAndGet();
+        String cuerpo = cuerpoRegistro(n, "integracion" + n + "@correo.com", "Centro")
+                .replace("\"ocupacionId\": 1", "\"ocupacionId\": 999");
+        mockMvc.perform(post("/clientes").contentType(MediaType.APPLICATION_JSON).content(cuerpo))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.mensaje").value(org.hamcrest.Matchers.containsString("ocupacion")));
+    }
+
+    @Test
+    void registro_conCorreoSinDominioCompleto_responde400() throws Exception {
+        int n = SECUENCIA.incrementAndGet();
+        mockMvc.perform(post("/clientes")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(cuerpoRegistro(n, "integracion" + n + "@correo", "Centro")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.mensaje").value(org.hamcrest.Matchers.containsString("dominio completo")));
+    }
+
+    @Test
+    void validaciones_correo_esPublicaYRevisaElFormato() throws Exception {
+        mockMvc.perform(post("/validaciones/correo")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"correo\":\"ana@gmail\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.valido").value(false));
+        mockMvc.perform(post("/validaciones/correo")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"correo\":\"ana@gmail.com\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.valido").value(true));
     }
 }

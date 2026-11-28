@@ -1,5 +1,5 @@
 -- Esquema consolidado SOLO para pruebas de integracion sobre H2.
--- Refleja el estado final de src/main/resources/db/migration (V1..V15),
+-- Refleja el estado final de src/main/resources/db/migration (V1..V18),
 -- pero sin la sintaxis exclusiva de PostgreSQL que H2 no soporta
 -- (ON CONFLICT, UPDATE ... FROM, ALTER TABLE con varias acciones, el
 -- operador de regex ~). Si se agrega una migracion real que cambie
@@ -41,6 +41,37 @@ CREATE TABLE nacionalidades (
 
 INSERT INTO nacionalidades (nombre) VALUES ('MEXICANA'), ('ESTADOUNIDENSE'), ('OTRA');
 
+CREATE TABLE ocupaciones (
+    id     SERIAL PRIMARY KEY,
+    nombre TEXT NOT NULL UNIQUE
+);
+
+INSERT INTO ocupaciones (nombre) VALUES ('Ingeniero(a)'), ('Estudiante'), ('Otra');
+
+CREATE TABLE rangos_ingreso (
+    id          SERIAL PRIMARY KEY,
+    descripcion TEXT          NOT NULL UNIQUE,
+    minimo      NUMERIC(12,2) NOT NULL,
+    maximo      NUMERIC(12,2)
+);
+
+INSERT INTO rangos_ingreso (descripcion, minimo, maximo) VALUES
+    ('Menos de $10,000', 0, 10000),
+    ('$10,000 a $15,000', 10000, 15000),
+    ('Más de $50,000', 50000, NULL);
+
+CREATE TABLE codigos_postales (
+    id                SERIAL PRIMARY KEY,
+    codigo_postal     VARCHAR(10) NOT NULL,
+    asentamiento      TEXT        NOT NULL,
+    tipo_asentamiento TEXT,
+    municipio         TEXT        NOT NULL,
+    estado            TEXT        NOT NULL,
+    ciudad            TEXT
+);
+
+CREATE INDEX ix_codigos_postales_cp ON codigos_postales (codigo_postal);
+
 CREATE TABLE clientes (
     id                   SERIAL PRIMARY KEY,
     nombre               TEXT          NOT NULL,
@@ -56,16 +87,18 @@ CREATE TABLE clientes (
     correo_electronico   TEXT          NOT NULL,
     telefono_movil       TEXT          NOT NULL,
     telefono_alternativo TEXT,
-    ocupacion            TEXT          NOT NULL,
+    ocupacion_id         INTEGER       NOT NULL,
     empresa              TEXT          NOT NULL,
-    ingreso_mensual      NUMERIC(12,2) NOT NULL,
+    rango_ingreso_id     INTEGER       NOT NULL,
     activo               BOOLEAN       NOT NULL DEFAULT TRUE,
     fecha_registro       TIMESTAMP     NOT NULL DEFAULT NOW(),
     fecha_actualizacion  TIMESTAMP     NOT NULL DEFAULT NOW(),
     CONSTRAINT uq_clientes_curp UNIQUE (curp),
     CONSTRAINT uq_clientes_rfc UNIQUE (rfc),
     CONSTRAINT uq_clientes_correo UNIQUE (correo_electronico),
-    CONSTRAINT fk_clientes_nacionalidad FOREIGN KEY (nacionalidad_id) REFERENCES nacionalidades (id)
+    CONSTRAINT fk_clientes_nacionalidad FOREIGN KEY (nacionalidad_id) REFERENCES nacionalidades (id),
+    CONSTRAINT fk_clientes_ocupacion FOREIGN KEY (ocupacion_id) REFERENCES ocupaciones (id),
+    CONSTRAINT fk_clientes_rango_ingreso FOREIGN KEY (rango_ingreso_id) REFERENCES rangos_ingreso (id)
 );
 
 CREATE TABLE domicilios (
@@ -165,6 +198,13 @@ CREATE TABLE pagos (
     codigo_respuesta    TEXT,
     mensaje             TEXT,
     fecha               TIMESTAMP     NOT NULL DEFAULT NOW(),
+    upc                 VARCHAR(40),
+    hora_local          VARCHAR(14),
+    unidad              TEXT,
+    dispositivo         TEXT,
+    comision            TEXT,
+    codigo_canje        TEXT,
+    leyenda             TEXT,
     CONSTRAINT uq_pagos_operacion UNIQUE (operacion_id),
     CONSTRAINT fk_pagos_cuenta FOREIGN KEY (cuenta_id) REFERENCES cuentas (id)
 );
