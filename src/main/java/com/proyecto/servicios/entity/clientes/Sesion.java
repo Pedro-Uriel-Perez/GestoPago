@@ -16,8 +16,9 @@ import lombok.Setter;
 import java.time.LocalDateTime;
 
 /**
- * Sesion de un cliente en UN dispositivo (WEB o MOVIL). Un cliente puede
- * tener una sesion activa por dispositivo al mismo tiempo. identificador es
+ * Sesion de un cliente en un dispositivo (WEB o MOVIL). Un cliente tiene una
+ * sola sesion activa: al iniciar en otro dispositivo se cierra la anterior
+ * (motivoCierre = OTRO_DISPOSITIVO). identificador es
  * el "sid" que viaja dentro del JWT: permite ubicar la sesion sin tener que
  * buscar por el token, que se guarda cifrado con AES.
  */
@@ -29,6 +30,11 @@ public class Sesion {
 
     public static final String DISPOSITIVO_WEB = "WEB";
     public static final String DISPOSITIVO_MOVIL = "MOVIL";
+
+    public static final String CERRADA_POR_OTRO_DISPOSITIVO = "OTRO_DISPOSITIVO";
+    public static final String CERRADA_POR_EL_CLIENTE = "CIERRE";
+    public static final String CERRADA_POR_INACTIVIDAD = "INACTIVIDAD";
+    public static final String CERRADA_POR_BAJA = "BAJA";
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -56,14 +62,18 @@ public class Sesion {
     @Column(name = "fecha_ultimo_acceso", nullable = false)
     private LocalDateTime fechaUltimoAcceso;
 
+    @Column(name = "motivo_cierre", length = 20)
+    private String motivoCierre;
+
     @PrePersist
     void alCrear() {
         fechaInicio = LocalDateTime.now(ZonaHoraria.MEXICO);
         fechaUltimoAcceso = fechaInicio;
     }
 
-    public void cerrar() {
+    public void cerrar(String motivo) {
         activa = false;
         jwtToken = null;
+        motivoCierre = motivo;
     }
 }

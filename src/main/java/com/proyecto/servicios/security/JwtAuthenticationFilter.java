@@ -18,6 +18,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import java.io.IOException;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Autentica cada request contra el JWT del header Authorization, pero no se
@@ -50,6 +51,12 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
      */
     private static final String RUTA_SIN_ACTIVIDAD = "/login/sesiones";
 
+    /**
+     * Si el token es de una sesion ya cerrada, aqui queda el motivo
+     * (OTRO_DISPOSITIVO, INACTIVIDAD...) para que la respuesta 401 lo diga.
+     */
+    public static final String ATRIBUTO_MOTIVO_CIERRE = "gestopago.motivoCierreSesion";
+
     private final JwtService jwtService;
     private final SesionRepository sesionRepository;
 
@@ -60,20 +67,25 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         String header = request.getHeader(HttpHeaders.AUTHORIZATION);
 
         if (header != null && header.startsWith("Bearer ")) {
-            autenticarSiTokenValido(header.substring(7), !RUTA_SIN_ACTIVIDAD.equals(request.getRequestURI()));
+            autenticarSiTokenValido(request, header.substring(7),
+                    !RUTA_SIN_ACTIVIDAD.equals(request.getRequestURI()));
         }
 
         filterChain.doFilter(request, response);
     }
 
-    private void autenticarSiTokenValido(String token, boolean cuentaComoActividad) {
+    private void autenticarSiTokenValido(HttpServletRequest request, String token, boolean cuentaComoActividad) {
         try {
             Integer clienteId = jwtService.obtenerClienteId(token);
             String sesionId = jwtService.obtenerSesionId(token);
             if (sesionId == null) {
                 return;
             }
-            sesionRepository.findByIdentificador(sesionId)
+            Optional<Sesion> sesionDelToken = sesionRepository.findByIdentificador(sesionId);
+            sesionDelToken
+                    .filter(sesion -> !Boolean.TRUE.equals(sesion.getActiva()) && sesion.getMotivoCierre() != null)
+                    .ifPresent(sesion -> request.setAttribute(ATRIBUTO_MOTIVO_CIERRE, sesion.getMotivoCierre()));
+            sesionDelToken
                     .filter(Sesion::getActiva)
                     .filter(sesion -> token.equals(sesion.getJwtToken()))
                     .ifPresent(sesion -> {

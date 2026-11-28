@@ -3,6 +3,7 @@ package com.proyecto.servicios.controller;
 import com.proyecto.servicios.exception.NegocioException;
 import com.proyecto.servicios.model.clientes.LoginRequest;
 import com.proyecto.servicios.model.clientes.LoginResponse;
+import com.proyecto.servicios.model.clientes.SegundoFactorRequest;
 import com.proyecto.servicios.model.clientes.SesionResponse;
 import com.proyecto.servicios.service.LoginService;
 import jakarta.validation.Valid;
@@ -34,17 +35,21 @@ public class LoginController {
         this.loginService = loginService;
     }
 
+    /** Paso 1: correo y contrasena. Regresa el token para el paso 2 (y el QR si hace falta). */
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<LoginResponse> iniciarSesion(@Valid @RequestBody LoginRequest request) {
-        String jwt = loginService.iniciarSesion(
-                request.getCorreoElectronico(), request.getPassword(), request.getDispositivo());
-        return ResponseEntity.ok(new LoginResponse(jwt));
+        return ResponseEntity.ok(loginService.iniciarSesion(
+                request.getCorreoElectronico(), request.getPassword(), request.getDispositivo()));
     }
 
-    /**
-     * Cierra la sesion del dispositivo que hace la peticion; la sesion del
-     * otro dispositivo (web o movil) sigue abierta.
-     */
+    /** Paso 2: codigo de la app de autenticacion. Regresa el JWT. */
+    @PostMapping(value = "/2fa", consumes = MediaType.APPLICATION_JSON_VALUE,
+            produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<LoginResponse> segundoFactor(@Valid @RequestBody SegundoFactorRequest request) {
+        return ResponseEntity.ok(loginService.completarInicioSesion(request.tokenTemporal(), request.codigo()));
+    }
+
+    /** Cierra la sesion del dispositivo que hace la peticion. */
     @PostMapping("/{clienteId}/cerrar")
     public ResponseEntity<Void> cerrarSesion(@PathVariable Integer clienteId, Authentication authentication) {
         if (!clienteId.equals(authentication.getPrincipal())) {
@@ -55,8 +60,9 @@ public class LoginController {
     }
 
     /**
-     * Sesiones activas del cliente autenticado. Las apps lo consultan para
-     * avisar cuando se inicia sesion en otro dispositivo.
+     * Sesion activa del cliente autenticado. Las apps lo consultan cada
+     * poco: si se inicio sesion en otro dispositivo, responde 401 con ese
+     * motivo y la app avisa que se cerro.
      */
     @GetMapping(value = "/sesiones", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<List<SesionResponse>> obtenerSesiones(Authentication authentication) {

@@ -182,7 +182,7 @@ class ClienteServiceImplTest {
         ArgumentCaptor<com.proyecto.servicios.entity.clientes.Saldo> saldoCaptor =
                 ArgumentCaptor.forClass(com.proyecto.servicios.entity.clientes.Saldo.class);
         verify(saldoRepository).save(saldoCaptor.capture());
-        assertThat(saldoCaptor.getValue().getMonto()).isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(saldoCaptor.getValue().getMonto()).isEqualByComparingTo("5000");
         assertThat(saldoCaptor.getValue().getTipoMovimiento()).isEqualTo("APERTURA");
 
         verify(loginService).registrarCredenciales(clienteGuardado, "contrasena123");

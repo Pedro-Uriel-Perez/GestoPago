@@ -24,6 +24,7 @@ import com.proyecto.servicios.service.NacionalidadService;
 import com.proyecto.servicios.service.VerificadorCorreo;
 import com.proyecto.servicios.specification.ClienteSpecifications;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -50,6 +51,10 @@ public class ClienteServiceImpl implements ClienteService {
     private final CatalogoService catalogoService;
     private final VerificadorCorreo verificadorCorreo;
     private final SecureRandom generadorAleatorio = new SecureRandom();
+
+    /** Con cuanto se abre cada cuenta nueva (ya no hay depositos). */
+    @Value("${cuentas.saldo-inicial:5000}")
+    private BigDecimal montoSaldoInicial = new BigDecimal("5000");
 
     public ClienteServiceImpl(ClienteRepository clienteRepository,
                                DomicilioRepository domicilioRepository,
@@ -99,7 +104,7 @@ public class ClienteServiceImpl implements ClienteService {
 
         Saldo saldoInicial = new Saldo();
         saldoInicial.setCuenta(cuenta);
-        saldoInicial.setMonto(BigDecimal.ZERO);
+        saldoInicial.setMonto(montoSaldoInicial);
         saldoInicial.setTipoMovimiento("APERTURA");
         saldoInicial.setDescripcion("Saldo inicial de apertura de cuenta");
         saldoRepository.save(saldoInicial);

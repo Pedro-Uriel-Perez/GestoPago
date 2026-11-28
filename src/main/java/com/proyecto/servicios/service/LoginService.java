@@ -1,6 +1,7 @@
 package com.proyecto.servicios.service;
 
 import com.proyecto.servicios.entity.clientes.Cliente;
+import com.proyecto.servicios.model.clientes.LoginResponse;
 import com.proyecto.servicios.model.clientes.SesionResponse;
 
 import java.util.List;
@@ -16,17 +17,24 @@ public interface LoginService {
     void registrarCredenciales(Cliente cliente, String passwordPlano);
 
     /**
-     * Verifica correo + contrasena contra el hash guardado, abre una sesion
-     * para el dispositivo indicado (WEB o MOVIL; null = WEB) y emite su JWT.
-     * La sesion del otro dispositivo sigue activa; si ya habia alguna sesion
-     * abierta, se le avisa al cliente por correo del nuevo inicio de sesion.
+     * Primer paso: verifica correo + contrasena. No abre la sesion todavia:
+     * regresa un token temporal para el codigo de la app de autenticacion
+     * (y el QR para conectarla, si aun no lo hace).
      */
-    String iniciarSesion(String correoElectronico, String passwordPlano, String dispositivo);
+    LoginResponse iniciarSesion(String correoElectronico, String passwordPlano, String dispositivo);
 
     /**
-     * Cierra solo la sesion indicada (la del dispositivo que lo pide), sin
-     * afectar la sesion del otro dispositivo.
+     * Segundo paso: con el codigo correcto abre la sesion en el dispositivo
+     * del primer paso y emite el JWT. Solo hay una sesion por cliente: la
+     * que tuviera abierta en otro dispositivo se cierra y se le avisa por
+     * correo.
      */
+    LoginResponse completarInicioSesion(String tokenTemporal, String codigo);
+
+    /** Cambia la contrasena si la actual es correcta (401 si no). */
+    void cambiarPassword(Integer clienteId, String passwordActual, String passwordNueva);
+
+    /** Cierra la sesion indicada (la del dispositivo que lo pide). */
     void cerrarSesion(Integer clienteId, String sesionId);
 
     /**

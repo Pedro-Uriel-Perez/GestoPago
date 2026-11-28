@@ -3,6 +3,7 @@ package com.proyecto.servicios.controller;
 import com.proyecto.servicios.exception.NegocioException;
 import com.proyecto.servicios.model.clientes.LoginRequest;
 import com.proyecto.servicios.model.clientes.LoginResponse;
+import com.proyecto.servicios.model.clientes.SegundoFactorRequest;
 import com.proyecto.servicios.model.clientes.SesionResponse;
 import com.proyecto.servicios.service.LoginService;
 import org.junit.jupiter.api.Test;
@@ -48,12 +49,24 @@ class LoginControllerTest {
         request.setCorreoElectronico("pedro@correo.com");
         request.setPassword("Secreta123");
         request.setDispositivo("MOVIL");
-        when(loginService.iniciarSesion("pedro@correo.com", "Secreta123", "MOVIL")).thenReturn("jwt-generado");
+        when(loginService.iniciarSesion("pedro@correo.com", "Secreta123", "MOVIL"))
+                .thenReturn(LoginResponse.pedirCodigo("tok"));
 
         ResponseEntity<LoginResponse> respuesta = loginController.iniciarSesion(request);
 
         assertThat(respuesta.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(respuesta.getBody().getPaso()).isEqualTo(LoginResponse.PASO_CODIGO);
+        assertThat(respuesta.getBody().getTokenTemporal()).isEqualTo("tok");
+    }
+
+    @Test
+    void segundoFactor_regresa200ConElJwt() {
+        when(loginService.completarInicioSesion("tok", "123456")).thenReturn(new LoginResponse("jwt-generado"));
+
+        ResponseEntity<LoginResponse> respuesta = loginController.segundoFactor(new SegundoFactorRequest("tok", "123456"));
+
         assertThat(respuesta.getBody().getJwt()).isEqualTo("jwt-generado");
+        assertThat(respuesta.getBody().getPaso()).isEqualTo(LoginResponse.PASO_LISTO);
     }
 
     @Test

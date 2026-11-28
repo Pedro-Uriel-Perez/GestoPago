@@ -54,6 +54,19 @@ public class Login {
     @Column(name = "password_hash", columnDefinition = "TEXT")
     private String passwordHash;
 
+    /** Secreto TOTP de la app de autenticacion (Base32), cifrado con AES. */
+    @Convert(converter = AesStringConverter.class)
+    @Column(name = "totp_secreto", columnDefinition = "TEXT")
+    private String totpSecreto;
+
+    /** true cuando el cliente ya conecto su app (confirmo un primer codigo). */
+    @Column(name = "totp_activo", nullable = false)
+    private Boolean totpActivo = false;
+
+    /** Ultimo periodo de 30 s cuyo codigo se acepto: no se acepta de nuevo. */
+    @Column(name = "totp_ultimo_periodo")
+    private Long totpUltimoPeriodo;
+
     @Column(name = "sesion_activa", nullable = false)
     private Boolean sesionActiva = false;
 

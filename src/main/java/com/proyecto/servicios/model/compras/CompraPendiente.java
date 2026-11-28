@@ -9,7 +9,7 @@ import java.math.BigDecimal;
 
 /**
  * Snapshot de una compra iniciada (POST /compras) mientras se espera la
- * confirmacion del PIN de 2FA (POST /compras/confirmar). Se guarda en Redis
+ * confirmacion con el codigo de la app de autenticacion (POST /compras/confirmar). Se guarda en Redis
  * con TTL corto, nunca en Postgres: es un estado transitorio, no un
  * historial. El payload que se le manda a GestoPago en la confirmacion debe
  * ser EXACTAMENTE el mismo que se congelo aqui al iniciar la compra.
@@ -41,6 +41,4 @@ public class CompraPendiente {
     private String horaLocal;
 
     private BigDecimal monto;
-
-    private String codigoVerificacion;
 }
