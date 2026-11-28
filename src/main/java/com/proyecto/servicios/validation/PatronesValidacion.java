@@ -9,7 +9,7 @@ public final class PatronesValidacion {
 
     public static final String CURP =
             "^[A-Z][AEIOU][A-Z]{2}\\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\\d|3[01])[HM]" +
-                    "(AS|BC|BS|CC|CL|CM|CS|CH|DF|DG|GT|GR|HG|JC|MC|MN|MS|NT|NL|OC|PL|QO|QR|SP|SL|SR|TC|TL|TS|VZ|YN|ZS|NE)" +
+                    "(AS|BC|BS|CC|CL|CM|CS|CH|DF|DG|GT|GR|HG|JC|MC|MN|MS|NT|NL|OC|PL|QT|QO|QR|SP|SL|SR|TC|TL|TS|VZ|YN|ZS|NE)" +
                     "[B-DF-HJ-NP-TV-Z]{3}[A-Z\\d]\\d$";
 
     public static final String RFC = "^[A-ZÑ&]{3,4}\\d{6}[A-Z0-9]{3}$";
