@@ -1,5 +1,7 @@
 package com.proyecto.servicios.mapper;
 
+import com.proyecto.servicios.entity.catalogos.Ocupacion;
+import com.proyecto.servicios.entity.catalogos.RangoIngreso;
 import com.proyecto.servicios.entity.clientes.Cliente;
 import com.proyecto.servicios.entity.clientes.Cuenta;
 import com.proyecto.servicios.entity.clientes.Domicilio;
@@ -51,8 +53,19 @@ class ClienteMapperImplTest {
         cliente.setCurp("PEMP000101HDFRNDA1");
         cliente.setRfc("PEMP000101AB1");
         cliente.setCorreoElectronico("pedro@correo.com");
-        cliente.setIngresoMensual(new BigDecimal("15000.00"));
         cliente.setNacionalidad(nacionalidad);
+
+        Ocupacion ocupacion = new Ocupacion();
+        ocupacion.setId(24);
+        ocupacion.setNombre("Estudiante");
+        cliente.setOcupacion(ocupacion);
+
+        RangoIngreso rango = new RangoIngreso();
+        rango.setId(3);
+        rango.setDescripcion("$15,000 a $20,000");
+        rango.setMinimo(new BigDecimal("15000"));
+        rango.setMaximo(new BigDecimal("20000"));
+        cliente.setRangoIngreso(rango);
         return cliente;
     }
 
@@ -71,9 +84,9 @@ class ClienteMapperImplTest {
         request.setCorreoElectronico("pedro@correo.com");
         request.setTelefonoMovil("5512345678");
         request.setTelefonoAlternativo("5587654321");
-        request.setOcupacion("Estudiante");
+        request.setOcupacionId(24);
         request.setEmpresa("UT");
-        request.setIngresoMensual(new BigDecimal("15000.00"));
+        request.setRangoIngresoId(3);
 
         Cliente cliente = mapper.toEntity(request);
 
@@ -81,9 +94,12 @@ class ClienteMapperImplTest {
         assertThat(cliente.getSegundoNombre()).isEqualTo("Uriel");
         assertThat(cliente.getCurp()).isEqualTo("PEMP000101HDFRNDA1");
         assertThat(cliente.getFechaNacimiento()).isEqualTo(LocalDate.of(2000, 1, 1));
-        assertThat(cliente.getIngresoMensual()).isEqualByComparingTo("15000.00");
+        assertThat(cliente.getEmpresa()).isEqualTo("UT");
         assertThat(cliente.getId()).isNull();
+        // Los catalogos los resuelve ClienteServiceImpl con su id, no el mapper.
         assertThat(cliente.getNacionalidad()).isNull();
+        assertThat(cliente.getOcupacion()).isNull();
+        assertThat(cliente.getRangoIngreso()).isNull();
     }
 
     @Test
@@ -97,9 +113,9 @@ class ClienteMapperImplTest {
         request.setEstadoCivil("CASADO");
         request.setCorreoElectronico("juan@correo.com");
         request.setTelefonoMovil("5511111111");
-        request.setOcupacion("Ingeniero");
+        request.setOcupacionId(1);
         request.setEmpresa("ACME");
-        request.setIngresoMensual(new BigDecimal("20000.00"));
+        request.setRangoIngresoId(4);
 
         mapper.actualizarEntity(request, cliente);
 
@@ -108,6 +124,7 @@ class ClienteMapperImplTest {
         assertThat(cliente.getCurp()).isEqualTo("PEMP000101HDFRNDA1");
         assertThat(cliente.getRfc()).isEqualTo("PEMP000101AB1");
         assertThat(cliente.getId()).isEqualTo(7);
+        assertThat(cliente.getOcupacion().getNombre()).isEqualTo("Estudiante");
     }
 
     @Test
@@ -118,6 +135,10 @@ class ClienteMapperImplTest {
         assertThat(response.getNombre()).isEqualTo("Pedro");
         assertThat(response.getNacionalidadId()).isEqualTo(1);
         assertThat(response.getNacionalidad()).isEqualTo("Mexicana");
+        assertThat(response.getOcupacionId()).isEqualTo(24);
+        assertThat(response.getOcupacion()).isEqualTo("Estudiante");
+        assertThat(response.getRangoIngresoId()).isEqualTo(3);
+        assertThat(response.getRangoIngreso()).isEqualTo("$15,000 a $20,000");
         assertThat(response.getDomicilio()).isNull();
         assertThat(response.getCuenta()).isNull();
     }

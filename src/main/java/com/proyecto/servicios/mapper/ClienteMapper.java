@@ -25,6 +25,8 @@ public interface ClienteMapper {
     @Mapping(target = "fechaRegistro", ignore = true)
     @Mapping(target = "fechaActualizacion", ignore = true)
     @Mapping(target = "nacionalidad", ignore = true)
+    @Mapping(target = "ocupacion", ignore = true)
+    @Mapping(target = "rangoIngreso", ignore = true)
     Cliente toEntity(ClienteRequest request);
 
     @Mapping(target = "id", ignore = true)
@@ -35,12 +37,18 @@ public interface ClienteMapper {
     @Mapping(target = "fechaRegistro", ignore = true)
     @Mapping(target = "fechaActualizacion", ignore = true)
     @Mapping(target = "nacionalidad", ignore = true)
+    @Mapping(target = "ocupacion", ignore = true)
+    @Mapping(target = "rangoIngreso", ignore = true)
     void actualizarEntity(ClienteActualizaRequest request, @MappingTarget Cliente cliente);
 
     @Mapping(target = "domicilio", ignore = true)
     @Mapping(target = "cuenta", ignore = true)
     @Mapping(target = "nacionalidadId", source = "nacionalidad.id")
     @Mapping(target = "nacionalidad", source = "nacionalidad.nombre")
+    @Mapping(target = "ocupacionId", source = "ocupacion.id")
+    @Mapping(target = "ocupacion", source = "ocupacion.nombre")
+    @Mapping(target = "rangoIngresoId", source = "rangoIngreso.id")
+    @Mapping(target = "rangoIngreso", source = "rangoIngreso.descripcion")
     ClienteResponse toResponse(Cliente cliente);
 
     List<ClienteResponse> toResponseList(List<Cliente> clientes);

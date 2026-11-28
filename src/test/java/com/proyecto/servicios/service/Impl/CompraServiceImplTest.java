@@ -107,6 +107,7 @@ class CompraServiceImplTest {
         lenient().when(bitacora.registrar(anyString(), any(), any(), any())).thenAnswer(inv ->
                 inv.<java.util.function.Supplier<GestoPagoSenTxResponse>>getArgument(3).get());
         ReflectionTestUtils.setField(compraService, "unidad", "083");
+        ReflectionTestUtils.setField(compraService, "dispositivo", "GPS83-TPV-17");
         ReflectionTestUtils.setField(compraService, "exigirValidacionDeReferencia", true);
         lenient().when(pagoRepository.save(any(Pago.class))).thenAnswer(inv -> {
             Pago pago = inv.getArgument(0);
@@ -122,6 +123,9 @@ class CompraServiceImplTest {
         cliente.setId(CLIENTE_ID);
         cliente.setActivo(true);
         cliente.setCorreoElectronico("cliente@correo.com");
+        cliente.setNombre("Ana");
+        cliente.setApellidoPaterno("Lopez");
+        cliente.setApellidoMaterno("Diaz");
         return cliente;
     }
 
@@ -431,18 +435,24 @@ class CompraServiceImplTest {
     }
 
     @Test
-    void confirmarCompra_gestoPagoRechaza_lanzaExcepcionYLiberaLaCuenta() throws Exception {
+    void confirmarCompra_gestoPagoRechaza_regresaComprobanteRechazadoYLiberaLaCuenta() throws Exception {
         prepararPendienteEnRedis();
         prepararCuentaBloqueadaConSaldo("100.00");
         when(cipher.encriptar(anyString())).thenReturn("cifrado");
-        when(senTxClient.sendTx(any())).thenReturn(respuestaGestoPago("02", "Saldo Insuficiente."));
+        GestoPagoSenTxResponse rechazo = respuestaGestoPago("55", "Origen Valido");
+        rechazo.setNumAutorizacion("-1");
+        rechazo.setIdTx(null);
+        when(senTxClient.sendTx(any())).thenReturn(rechazo);
 
-        CompraConfirmarRequest confirmacion = confirmarConPin("111111");
-        assertThatThrownBy(() -> compraService.confirmarCompra(confirmacion, CLIENTE_ID))
-                .isInstanceOf(NegocioException.class)
-                .hasFieldOrPropertyWithValue("status", HttpStatus.CONFLICT)
-                .hasMessage("Saldo Insuficiente.");
+        CompraResultadoResponse resultado = compraService.confirmarCompra(confirmarConPin("111111"), CLIENTE_ID);
 
+        assertThat(resultado.getEstado()).isEqualTo("RECHAZADO");
+        assertThat(resultado.getMensaje()).isEqualTo("Origen Valido");
+        assertThat(resultado.getNumeroAutorizacion()).isEqualTo("-1");
+        assertThat(resultado.getSaldoRestante()).isNull();
+        assertThat(resultado.getComprobante().getCodigoRespuesta()).isEqualTo("55");
+        assertThat(resultado.getComprobante().getUpc()).isEqualTo("UPC123");
+        verify(mailService).enviarComprobante(eq("cliente@correo.com"), any(PagoResponse.class));
         verify(saldoRepository, never()).save(any());
         verify(redisTemplate).delete("compra:pendiente:" + OPERACION_ID);
         verify(redisTemplate).delete("compra:cuenta-activa:" + CUENTA_ID);
@@ -503,11 +513,9 @@ class CompraServiceImplTest {
         when(senTxClient.sendTx(any())).thenThrow(RetryableException.class);
         when(senTxClient.confirmTx(any())).thenReturn(respuestaGestoPago("82", "La transaccion no ha sido registrada"));
 
-        CompraConfirmarRequest confirmacion = confirmarConPin("111111");
-        assertThatThrownBy(() -> compraService.confirmarCompra(confirmacion, CLIENTE_ID))
-                .isInstanceOf(NegocioException.class)
-                .hasFieldOrPropertyWithValue("status", HttpStatus.CONFLICT);
+        CompraResultadoResponse resultado = compraService.confirmarCompra(confirmarConPin("111111"), CLIENTE_ID);
 
+        assertThat(resultado.getEstado()).isEqualTo("RECHAZADO");
         verify(saldoRepository, never()).save(any());
     }
 
@@ -519,17 +527,20 @@ class CompraServiceImplTest {
         when(senTxClient.sendTx(any())).thenThrow(RetryableException.class);
         when(senTxClient.confirmTx(any())).thenThrow(RetryableException.class);
 
-        CompraConfirmarRequest confirmacion = confirmarConPin("111111");
-        assertThatThrownBy(() -> compraService.confirmarCompra(confirmacion, CLIENTE_ID))
-                .isInstanceOf(NegocioException.class)
-                .hasFieldOrPropertyWithValue("status", HttpStatus.ACCEPTED);
+        CompraResultadoResponse resultado = compraService.confirmarCompra(confirmarConPin("111111"), CLIENTE_ID);
 
+        assertThat(resultado.getEstado()).isEqualTo("PENDIENTE");
+        assertThat(resultado.getComprobante().getEstado()).isEqualTo("PENDIENTE");
         ArgumentCaptor<ConciliacionPendiente> conciliacion = ArgumentCaptor.forClass(ConciliacionPendiente.class);
         verify(conciliacionRepository).save(conciliacion.capture());
         assertThat(conciliacion.getValue().getUpc()).isEqualTo("UPC123");
         assertThat(conciliacion.getValue().getMonto()).isEqualByComparingTo(BigDecimal.TEN);
         verify(saldoRepository, never()).save(any());
-        verify(redisTemplate, never()).delete(anyString());
+        // La operacion ya no se puede volver a confirmar, pero la cuenta
+        // sigue bloqueada hasta que expire: no se sabe si ya se cobro.
+        verify(redisTemplate).delete("compra:pendiente:" + OPERACION_ID);
+        verify(redisTemplate, never()).delete("compra:cuenta-activa:" + CUENTA_ID);
+        verify(mailService).enviarComprobante(eq("cliente@correo.com"), any(PagoResponse.class));
     }
 
     // ---------- historial de pagos ----------
@@ -568,15 +579,62 @@ class CompraServiceImplTest {
     }
 
     @Test
+    void confirmarCompra_exitosa_regresaElComprobanteCompletoYLoMandaPorCorreo() throws Exception {
+        prepararPendienteEnRedis();
+        prepararCuentaBloqueadaConSaldo("100.00");
+        GestoPagoProducto producto = productoRecargaDe10Pesos();
+        producto.setProducto("Telcel $10");
+        producto.setServicio("Telcel");
+        producto.setLegend("Para aclaraciones llama al *264. Conserva tu comprobante de pago.");
+        when(productoRepository.findByIdProducto(582)).thenReturn(Optional.of(producto));
+        when(cipher.encriptar(anyString())).thenReturn("cifrado");
+        GestoPagoSenTxResponse exito = respuestaGestoPago("01", "Operacion realizada con exito");
+        exito.setComision("0.00");
+        when(senTxClient.sendTx(any())).thenReturn(exito);
+
+        CompraResultadoResponse resultado = compraService.confirmarCompra(confirmarConPin("111111"), CLIENTE_ID);
+
+        PagoResponse comprobante = resultado.getComprobante();
+        assertThat(resultado.getEstado()).isEqualTo("EXITOSO");
+        assertThat(comprobante.getId()).isEqualTo(77);
+        assertThat(comprobante.getConcepto()).isEqualTo("Recarga de $10.00 Telcel");
+        assertThat(comprobante.getNumeroAutorizacion()).isEqualTo("AUTH123");
+        assertThat(comprobante.getUpc()).isEqualTo("UPC123");
+        assertThat(comprobante.getHoraLocal()).isEqualTo("20220101235900");
+        assertThat(comprobante.getUnidad()).isEqualTo("083");
+        assertThat(comprobante.getDispositivo()).isEqualTo("GPS83-TPV-17");
+        assertThat(comprobante.getComision()).isEqualTo("0.00");
+        assertThat(comprobante.getLeyenda()).startsWith("Para aclaraciones");
+        assertThat(comprobante.getCuenta()).isEqualTo("****7890");
+        assertThat(comprobante.getCliente()).isEqualTo("Ana Lopez Diaz");
+        verify(mailService).enviarComprobante("cliente@correo.com", comprobante);
+    }
+
+    @Test
+    void confirmarCompra_tarjetaDeRegalo_guardaElCodigoDeCanjeYLaLeyendaDeLaRespuesta() throws Exception {
+        prepararPendienteEnRedis();
+        prepararCuentaBloqueadaConSaldo("100.00");
+        when(cipher.encriptar(anyString())).thenReturn("cifrado");
+        GestoPagoSenTxResponse exito = respuestaGestoPago("01", "Operacion realizada con exito");
+        exito.setPin("ABCD-1234");
+        exito.setLegend("Canjea tu codigo en la tienda.");
+        when(senTxClient.sendTx(any())).thenReturn(exito);
+
+        compraService.confirmarCompra(confirmarConPin("111111"), CLIENTE_ID);
+
+        Pago pago = pagoGuardado();
+        assertThat(pago.getCodigoCanje()).isEqualTo("ABCD-1234");
+        assertThat(pago.getLeyenda()).isEqualTo("Canjea tu codigo en la tienda.");
+    }
+
+    @Test
     void confirmarCompra_gestoPagoRechaza_dejaElPagoComoRechazadoConElMotivo() throws Exception {
         prepararPendienteEnRedis();
         prepararCuentaBloqueadaConSaldo("100.00");
         when(cipher.encriptar(anyString())).thenReturn("cifrado");
         when(senTxClient.sendTx(any())).thenReturn(respuestaGestoPago("02", "Saldo insuficiente"));
 
-        CompraConfirmarRequest confirmacion = confirmarConPin("111111");
-        assertThatThrownBy(() -> compraService.confirmarCompra(confirmacion, CLIENTE_ID))
-                .isInstanceOf(NegocioException.class);
+        compraService.confirmarCompra(confirmarConPin("111111"), CLIENTE_ID);
 
         Pago pago = pagoGuardado();
         assertThat(pago.getEstado()).isEqualTo("RECHAZADO");
@@ -592,9 +650,7 @@ class CompraServiceImplTest {
         when(senTxClient.sendTx(any())).thenThrow(RetryableException.class);
         when(senTxClient.confirmTx(any())).thenThrow(RetryableException.class);
 
-        CompraConfirmarRequest confirmacion = confirmarConPin("111111");
-        assertThatThrownBy(() -> compraService.confirmarCompra(confirmacion, CLIENTE_ID))
-                .isInstanceOf(NegocioException.class);
+        compraService.confirmarCompra(confirmarConPin("111111"), CLIENTE_ID);
 
         Pago pago = pagoGuardado();
         assertThat(pago.getEstado()).isEqualTo("PENDIENTE");
@@ -643,6 +699,27 @@ class CompraServiceImplTest {
         when(pagoRepository.findByIdAndClienteId(5, CLIENTE_ID)).thenReturn(Optional.of(pago));
 
         assertThat(compraService.obtenerPago(5, CLIENTE_ID).getEstado()).isEqualTo("PENDIENTE");
+    }
+
+    @Test
+    void obtenerPago_deServicio_incluyeCuentaEnmascaradaTitularYConcepto() {
+        Pago pago = new Pago();
+        pago.setId(6);
+        pago.setCuentaId(CUENTA_ID);
+        pago.setEstado("RECHAZADO");
+        pago.setNombreServicio("CFE");
+        pago.setReferencia("012345678901");
+        pago.setMonto(new BigDecimal("350.00"));
+        pago.setNumeroAutorizacion("-1");
+        when(pagoRepository.findByIdAndClienteId(6, CLIENTE_ID)).thenReturn(Optional.of(pago));
+        when(cuentaRepository.findById(CUENTA_ID)).thenReturn(Optional.of(cuentaDe(clienteActivo())));
+
+        PagoResponse detalle = compraService.obtenerPago(6, CLIENTE_ID);
+
+        assertThat(detalle.getConcepto()).isEqualTo("Pago de servicio CFE");
+        assertThat(detalle.getCuenta()).isEqualTo("****7890");
+        assertThat(detalle.getCliente()).isEqualTo("Ana Lopez Diaz");
+        assertThat(detalle.getNumeroAutorizacion()).isEqualTo("-1");
     }
 
     // ---------- verificarReferencia ----------

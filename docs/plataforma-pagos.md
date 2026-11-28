@@ -83,13 +83,48 @@ Campos: `nombreServicio`, `nombreProducto`, `logoUrl`, `fecha`, `referencia`,
 | `RECHAZADO` | GestoPago respondió con un rechazo. |
 | `PENDIENTE` | No se pudo confirmar el resultado (timeout en `sendTx` y en `confirmTx`). |
 
-## 5. Depósitos
+## 5. Comprobante de pago
+
+`POST /compras/confirmar` regresa siempre un comprobante, también cuando
+GestoPago rechaza el pago (por ejemplo `55 "Origen Valido"`, con número de
+autorización `-1`). El mismo comprobante se envía por correo al cliente
+(HTML y texto plano) cuando el pago ya quedó guardado.
+
+| HTTP | `estado` | Cuándo |
+|---|---|---|
+| 200 | `EXITOSO` | GestoPago aplicó el pago; trae `saldoRestante`. |
+| 200 | `RECHAZADO` | GestoPago lo rechazó; no se descuenta nada. |
+| 202 | `PENDIENTE` | No se pudo saber si se aplicó; queda en conciliación. |
+
+Respuesta: `estado`, `mensaje`, `numeroAutorizacion`, `idTransaccion`,
+`saldoRestante`, `pagoId` y `comprobante`. El comprobante (y
+`GET /compras/{pagoId}`) trae:
+
+| Campo | Qué es |
+|---|---|
+| `id` | Folio interno del pago. |
+| `concepto` | "Recarga de $10.00 Telcel" o "Pago de servicio CFE". |
+| `monto`, `comision` | Lo cobrado y la comisión que reporta GestoPago. |
+| `telefono` / `referencia` | A qué número o referencia se aplicó. |
+| `numeroAutorizacion` | Autorización de GestoPago (`-1` si lo rechazó). |
+| `idTransaccion` | Folio de GestoPago (`ID_TX`), si lo dio. |
+| `codigoRespuesta`, `mensaje` | Código y texto que respondió GestoPago. |
+| `upc` | Identificador único que se mandó a GestoPago (15 caracteres). |
+| `horaLocal` | Hora enviada a GestoPago (`yyyyMMddHHmmss`). |
+| `dispositivo`, `unidad` | Terminal registrada en GestoPago (`GPS83-TPV-17`) y unidad (`083`). |
+| `codigoCanje` | PIN de tarjetas de regalo/suscripciones, si GestoPago lo entregó (se guarda cifrado). |
+| `leyenda` | Texto de aclaraciones y quejas del producto. |
+| `cuenta`, `cliente` | Cuenta enmascarada (`****1804`) y titular. Solo en el detalle y en la confirmación. |
+
+Estos datos se guardan en `pagos` (migración V18) al momento del pago.
+
+## 6. Depósitos
 
 `POST /cuentas/depositos` — body: `numeroCuenta`, `monto` (0.01 a 50,000.00).
 Abona saldo a la cuenta del cliente autenticado (movimiento `DEPOSITO`) y
 regresa la cuenta con su saldo actualizado. 403 si la cuenta es de otro cliente.
 
-## 6. Requisitos de la especificación de GestoPago
+## 7. Requisitos de la especificación de GestoPago
 
 - **Un token por día.** La especificación pide no sacar un token por cada
   petición. El token se guarda en `gestopago_tokens` y se reutiliza mientras
@@ -101,10 +136,12 @@ regresa la cuenta con su saldo actualizado. 403 si la cuenta es de otro cliente.
   código, error si no hubo respuesta y duración. Se guarda en una
   transacción aparte para que quede aunque la operación falle.
 
-## 7. Variables de entorno nuevas
+## 8. Variables de entorno nuevas
 
 | Variable | Uso | Valor por defecto |
 |---|---|---|
+| `SEPOMEX_CARGA_AL_ARRANCAR` | Descargar el catálogo de códigos postales de Correos de México si la tabla está vacía. | `true` |
+| `CORREO_VERIFICAR_DOMINIO` | Revisar en el DNS el dominio del correo al registrarse. | `true` |
 | `CORS_ORIGENES` | Orígenes web que pueden llamar a la API. | `localhost` y `*.onrender.com` |
 | `GESTOPAGO_EXIGIR_VALIDACION_REFERENCIA` | Bloquear pagos con referencia inválida. | `true` |
 | `MAIL_HOST` / `MAIL_PORT` | Servidor y puerto SMTP. | `smtp.gmail.com` / `587` |

@@ -1,5 +1,6 @@
 package com.proyecto.servicios.service.Impl;
 
+import com.proyecto.servicios.model.compras.PagoResponse;
 import com.proyecto.servicios.service.MailService;
 import jakarta.mail.MessagingException;
 import jakarta.mail.internet.MimeMessage;
@@ -10,11 +11,17 @@ import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
+import org.springframework.web.util.HtmlUtils;
 
 import java.io.UnsupportedEncodingException;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * Correos al cliente. Cada uno se manda en HTML (con el mismo estilo oscuro
@@ -32,6 +39,16 @@ public class MailServiceImpl implements MailService {
             DateTimeFormatter.ofPattern("dd/MM/yyyy 'a las' HH:mm");
 
     private static final String NOMBRE_REMITENTE = "GestoPago";
+    private static final String PENDIENTE = "PENDIENTE";
+
+    /** Un renglon "etiqueta / valor" del ticket. */
+    private static final String FILA_COMPROBANTE = """
+            <tr>
+              <td style="padding:7px 0;font-size:13px;color:#A3ABB8;vertical-align:top;">%s</td>
+              <td style="padding:7px 0 7px 12px;font-size:14px;color:#F2F4F7;text-align:right;
+                         font-family:'Courier New',monospace;word-break:break-all;">%s</td>
+            </tr>
+            """;
 
     private final JavaMailSender mailSender;
 
@@ -98,6 +115,96 @@ public class MailServiceImpl implements MailService {
 
         enviar(destinatario, "Nuevo inicio de sesion en tu cuenta GestoPago", "Nuevo inicio de sesión", contenido, texto);
         log.info("Alerta de inicio de sesion enviada por correo. dispositivo={}", dispositivo);
+    }
+
+    /**
+     * @Async por la misma razon que la alerta de inicio de sesion: el pago ya
+     * quedo registrado y el comprobante tambien se ve en la app; si el correo
+     * falla, no debe cambiar la respuesta del pago.
+     */
+    @Override
+    @Async
+    public void enviarComprobante(String destinatario, PagoResponse comprobante) {
+        String estado = estadoLegible(comprobante.getEstado());
+        Map<String, String> datos = datosDelComprobante(comprobante);
+
+        String texto = "Comprobante de pago GestoPago\n\n" + comprobante.getConcepto() + "\nEstado: " + estado
+                + "\n\n" + datos.entrySet().stream()
+                        .map(e -> e.getKey() + ": " + e.getValue())
+                        .collect(Collectors.joining("\n"))
+                + (comprobante.getLeyenda() == null ? "" : "\n\n" + comprobante.getLeyenda());
+
+        String filas = datos.entrySet().stream()
+                .map(e -> FILA_COMPROBANTE.formatted(e.getKey(), escapar(e.getValue())))
+                .collect(Collectors.joining());
+
+        String contenido = """
+                <div style="display:inline-block;padding:6px 14px;border-radius:999px;font-size:13px;font-weight:700;
+                            background:%s;color:#111317;">%s</div>
+                <p style="margin:16px 0 4px 0;font-size:18px;font-weight:700;color:#F2F4F7;">%s</p>
+                <p style="margin:0 0 4px 0;font-size:32px;font-weight:700;color:#F2F4F7;">%s</p>
+                <table role="presentation" width="100%%" cellpadding="0" cellspacing="0" border="0"
+                       style="margin:20px 0 0 0;border-top:1px dashed #2A2E36;">
+                  %s
+                </table>
+                """.formatted(colorDeEstado(comprobante.getEstado()), estado, escapar(comprobante.getConcepto()),
+                        dinero(comprobante.getMonto()), filas)
+                + (comprobante.getLeyenda() == null ? "" : nota(escapar(comprobante.getLeyenda())));
+
+        enviar(destinatario, "Comprobante de pago GestoPago - " + estado, "Comprobante de pago", contenido, texto);
+        log.info("Comprobante enviado por correo. pagoId={}, estado={}", comprobante.getId(), comprobante.getEstado());
+    }
+
+    /** Renglones del ticket en orden; los que no tienen valor no se muestran. */
+    private static Map<String, String> datosDelComprobante(PagoResponse c) {
+        Map<String, String> datos = new LinkedHashMap<>();
+        agregar(datos, "Folio", c.getId() == null ? null : "#" + c.getId());
+        agregar(datos, "Número de autorización", c.getNumeroAutorizacion());
+        agregar(datos, "Folio GestoPago (ID_TX)", c.getIdTransaccion());
+        agregar(datos, "Teléfono", c.getTelefono());
+        agregar(datos, "Referencia", c.getReferencia());
+        agregar(datos, "Producto", c.getNombreProducto());
+        agregar(datos, "Código de canje", c.getCodigoCanje());
+        agregar(datos, "Comisión", c.getComision());
+        agregar(datos, "Fecha", c.getFecha() == null ? null : c.getFecha().format(FORMATO_FECHA_HORA));
+        agregar(datos, "Hora local enviada", c.getHoraLocal());
+        agregar(datos, "UPC", c.getUpc());
+        agregar(datos, "Dispositivo", c.getDispositivo());
+        agregar(datos, "Unidad", c.getUnidad());
+        agregar(datos, "Respuesta GestoPago", c.getCodigoRespuesta() == null
+                ? c.getMensaje() : c.getCodigoRespuesta() + " - " + c.getMensaje());
+        agregar(datos, "Cuenta", c.getCuenta());
+        agregar(datos, "Titular", c.getCliente());
+        return datos;
+    }
+
+    private static void agregar(Map<String, String> datos, String etiqueta, String valor) {
+        if (valor != null && !valor.isBlank()) {
+            datos.put(etiqueta, valor);
+        }
+    }
+
+    private static String estadoLegible(String estado) {
+        if ("EXITOSO".equals(estado)) {
+            return "Exitoso";
+        }
+        return PENDIENTE.equals(estado) ? "Pendiente de confirmar" : "Rechazado";
+    }
+
+    private static String colorDeEstado(String estado) {
+        if ("EXITOSO".equals(estado)) {
+            return "#C8F25A";
+        }
+        return PENDIENTE.equals(estado) ? "#FBBF24" : "#F87171";
+    }
+
+    private static String dinero(BigDecimal monto) {
+        return monto == null ? "" : String.format(Locale.US, "$%,.2f", monto);
+    }
+
+    /** Los datos vienen de GestoPago y del catalogo: se escapan antes de meterlos al HTML. */
+    private static String escapar(String texto) {
+        return texto == null ? "" : HtmlUtils.htmlEscape(texto, StandardCharsets.UTF_8.name());
     }
 
     private void enviar(String destinatario, String asunto, String titulo, String contenidoHtml, String textoPlano) {

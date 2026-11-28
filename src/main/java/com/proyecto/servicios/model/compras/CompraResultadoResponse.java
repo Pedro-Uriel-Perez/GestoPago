@@ -19,4 +19,10 @@ public class CompraResultadoResponse {
 
     /** Id del pago en el historial (GET /compras/{id}). */
     private Integer pagoId;
+
+    /** EXITOSO, RECHAZADO o PENDIENTE (este ultimo se responde con HTTP 202). */
+    private String estado;
+
+    /** Comprobante del pago, el mismo que se envia por correo. */
+    private PagoResponse comprobante;
 }

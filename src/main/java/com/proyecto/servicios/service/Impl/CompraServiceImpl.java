@@ -38,6 +38,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 
@@ -48,6 +50,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -62,6 +65,9 @@ public class CompraServiceImpl implements CompraService {
     private static final String PREFIJO_CLAVE_ACTIVA = "compra:cuenta-activa:";
     private static final int TIPO_FRONT_PAGO_SERVICIO = 2;
     private static final int TIPO_FRONT_CONSULTA = 4;
+    private static final String MENSAJE_EXITOSO = "Transaccion exitosa";
+    private static final String MENSAJE_PENDIENTE = "No fue posible confirmar si la transaccion se proceso en "
+            + "GestoPago. Se va a verificar manualmente, no la reintentes.";
 
     private final CuentaRepository cuentaRepository;
     private final SaldoRepository saldoRepository;
@@ -79,6 +85,9 @@ public class CompraServiceImpl implements CompraService {
 
     @Value("${gestopago.sendtx.unidad}")
     private String unidad;
+
+    @Value("${gestopago.auth.codigo-dispositivo}")
+    private String dispositivo;
 
     @Value("${gestopago.referencias.exigir-validacion:true}")
     private boolean exigirValidacionDeReferencia;
@@ -197,13 +206,14 @@ public class CompraServiceImpl implements CompraService {
      * mas simple y facil de verificar que un esquema de reserva en dos
      * fases.
      *
-     * noRollbackFor: cuando el resultado queda indeterminado, el registro de
-     * conciliacion (ConciliacionPendiente) se guarda justo antes de lanzar
-     * la NegocioException (202); sin esto el rollback automatico lo
-     * borraria. Es seguro aplicarlo a toda NegocioException de este metodo
-     * porque ninguna se lanza despues de escribir otra cosa: el descuento
-     * de saldo es lo ultimo que ocurre y solo en el camino exitoso. Errores
-     * inesperados (de base de datos, etc.) siguen haciendo rollback.
+     * Los tres resultados posibles (EXITOSO, RECHAZADO por GestoPago y
+     * PENDIENTE cuando no se pudo saber si se proceso) se regresan como
+     * respuesta normal con su comprobante, que tambien se envia por correo;
+     * solo los errores previos a llamar a GestoPago (operacion inexistente,
+     * PIN incorrecto, saldo insuficiente) son NegocioException, y ninguna
+     * se lanza despues de escribir algo, asi que noRollbackFor no puede
+     * dejar datos a medias. Errores inesperados (de base de datos, etc.)
+     * siguen haciendo rollback.
      */
     @Override
     @Transactional(noRollbackFor = NegocioException.class)
@@ -236,7 +246,18 @@ public class CompraServiceImpl implements CompraService {
             throw new NegocioException(HttpStatus.CONFLICT, "El saldo de la cuenta es insuficiente para esta compra");
         }
 
-        GestoPagoSenTxResponse respuesta = ejecutarSendTxConConciliacion(request.getOperacionId(), pendiente);
+        Optional<GestoPagoSenTxResponse> resultadoSendTx = ejecutarSendTxConConciliacion(pendiente);
+        if (resultadoSendTx.isEmpty()) {
+            registrarConciliacionPendiente(pendiente);
+            Pago pago = registrarPago(request.getOperacionId(), pendiente, Pago.ESTADO_PENDIENTE, null,
+                    MENSAJE_PENDIENTE);
+            // El candado de "cuenta activa" se queda hasta que expire (no se
+            // sabe si ya se cobro), pero la operacion ya no se puede volver a
+            // confirmar: un segundo envio podria duplicar el cargo.
+            redisTemplate.delete(clavePendiente(request.getOperacionId()));
+            return resultado(pago, cuenta, null);
+        }
+        GestoPagoSenTxResponse respuesta = resultadoSendTx.get();
 
         String codigo = respuesta.getMensaje() != null ? respuesta.getMensaje().getCodigo() : null;
         log.info("Respuesta GestoPago. operacionId={}, clienteId={}, upc={}, idProducto={}, codigo={}, "
@@ -249,22 +270,50 @@ public class CompraServiceImpl implements CompraService {
             String mensaje = respuesta.getMensaje() != null && respuesta.getMensaje().getTexto() != null
                     ? respuesta.getMensaje().getTexto()
                     : "GestoPago rechazo la transaccion (codigo " + codigo + ")";
-            registrarPago(request.getOperacionId(), pendiente, Pago.ESTADO_RECHAZADO, respuesta, mensaje);
-            throw new NegocioException(HttpStatus.CONFLICT, mensaje);
+            Pago pago = registrarPago(request.getOperacionId(), pendiente, Pago.ESTADO_RECHAZADO, respuesta, mensaje);
+            return resultado(pago, cuenta, null);
         }
 
         BigDecimal saldoRestante = registrarMovimientoSaldo(cuenta, saldoActual, pendiente, respuesta);
         Pago pago = registrarPago(request.getOperacionId(), pendiente, Pago.ESTADO_EXITOSO, respuesta,
-                "Transaccion exitosa");
+                MENSAJE_EXITOSO);
         liberarOperacion(request.getOperacionId(), pendiente.getCuentaId());
+        return resultado(pago, cuenta, saldoRestante);
+    }
+
+    /**
+     * Respuesta de la confirmacion con su comprobante, y el mismo
+     * comprobante por correo. El correo sale hasta que la transaccion se
+     * confirma en la base de datos, para no mandar un ticket de algo que al
+     * final no quedo registrado.
+     */
+    private CompraResultadoResponse resultado(Pago pago, Cuenta cuenta, BigDecimal saldoRestante) {
+        PagoResponse comprobante = aComprobante(pago, cuenta);
+        String correo = cuenta.getCliente().getCorreoElectronico();
+        alConfirmarTransaccion(() -> mailService.enviarComprobante(correo, comprobante));
 
         CompraResultadoResponse resultado = new CompraResultadoResponse();
-        resultado.setNumeroAutorizacion(respuesta.getNumAutorizacion());
-        resultado.setIdTransaccion(respuesta.getIdTx());
-        resultado.setSaldoRestante(saldoRestante.toPlainString());
-        resultado.setMensaje("Transaccion exitosa");
+        resultado.setEstado(pago.getEstado());
+        resultado.setNumeroAutorizacion(pago.getNumeroAutorizacion());
+        resultado.setIdTransaccion(pago.getIdTransaccion());
+        resultado.setSaldoRestante(saldoRestante == null ? null : saldoRestante.toPlainString());
+        resultado.setMensaje(pago.getMensaje());
         resultado.setPagoId(pago.getId());
+        resultado.setComprobante(comprobante);
         return resultado;
+    }
+
+    private static void alConfirmarTransaccion(Runnable accion) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            accion.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                accion.run();
+            }
+        });
     }
 
     /**
@@ -275,37 +324,34 @@ public class CompraServiceImpl implements CompraService {
      * (ej. credenciales invalidas, 4xx) si se puede asumir que no se
      * proceso, asi que esos se dejan propagar tal cual.
      */
-    private GestoPagoSenTxResponse ejecutarSendTxConConciliacion(String operacionId, CompraPendiente pendiente) {
+    private Optional<GestoPagoSenTxResponse> ejecutarSendTxConConciliacion(CompraPendiente pendiente) {
         MultiValueMap<String, String> form = construirFormularioCifrado(pendiente);
         try {
-            return bitacora.registrar("sendTx", pendiente.getUpc(), payloadEnClaro(pendiente),
-                    () -> senTxClient.sendTx(form));
+            return Optional.of(bitacora.registrar("sendTx", pendiente.getUpc(), payloadEnClaro(pendiente),
+                    () -> senTxClient.sendTx(form)));
         } catch (RetryableException e) {
             log.error("sendTx no respondio a tiempo, no se puede asumir que la transaccion no se proceso. "
                     + "Consultando confirmTx. upc={}", pendiente.getUpc(), e);
-            return consultarConfirmTx(operacionId, pendiente, form);
+            return consultarConfirmTx(pendiente, form);
         } catch (FeignException.InternalServerError | FeignException.ServiceUnavailable
                 | FeignException.BadGateway | FeignException.GatewayTimeout e) {
             log.error("GestoPago respondio con error de servidor en sendTx, consultando confirmTx para conciliar. "
                     + "upc={}", pendiente.getUpc(), e);
-            return consultarConfirmTx(operacionId, pendiente, form);
+            return consultarConfirmTx(pendiente, form);
         }
     }
 
-    private GestoPagoSenTxResponse consultarConfirmTx(String operacionId, CompraPendiente pendiente,
-                                                      MultiValueMap<String, String> form) {
+    /** Vacio si tampoco confirmTx permite saber que paso: el pago queda PENDIENTE. */
+    private Optional<GestoPagoSenTxResponse> consultarConfirmTx(CompraPendiente pendiente,
+                                                                MultiValueMap<String, String> form) {
         try {
-            return bitacora.registrar("confirmTx", pendiente.getUpc(), payloadEnClaro(pendiente),
-                    () -> senTxClient.confirmTx(form));
+            return Optional.of(bitacora.registrar("confirmTx", pendiente.getUpc(), payloadEnClaro(pendiente),
+                    () -> senTxClient.confirmTx(form)));
         } catch (Exception e) {
             log.error("confirmTx tampoco permitio determinar el estado real de la transaccion. "
                     + "Se registra para conciliacion manual, no se reintenta solo. upc={}, idProducto={}",
                     pendiente.getUpc(), pendiente.getIdProducto(), e);
-            registrarConciliacionPendiente(pendiente);
-            String mensaje = "No fue posible confirmar si la transaccion se proceso en GestoPago. "
-                    + "Se va a verificar manualmente, no la reintentes.";
-            registrarPago(operacionId, pendiente, Pago.ESTADO_PENDIENTE, null, mensaje);
-            throw new NegocioException(HttpStatus.ACCEPTED, mensaje);
+            return Optional.empty();
         }
     }
 
@@ -335,6 +381,7 @@ public class CompraServiceImpl implements CompraService {
         productoRepository.findByIdProducto(pendiente.getIdProducto()).ifPresent(producto -> {
             pago.setNombreProducto(producto.getProducto());
             pago.setNombreServicio(producto.getServicio());
+            pago.setLeyenda(producto.getLegend());
         });
         // En pagos de servicio el telefono es un relleno fijo que pide
         // GestoPago, no un dato del cliente: no se guarda en el historial.
@@ -343,10 +390,18 @@ public class CompraServiceImpl implements CompraService {
         pago.setMonto(pendiente.getMonto());
         pago.setEstado(estado);
         pago.setMensaje(mensaje);
+        pago.setUpc(pendiente.getUpc());
+        pago.setHoraLocal(pendiente.getHoraLocal());
+        pago.setUnidad(pendiente.getUnidad());
+        pago.setDispositivo(dispositivo);
         Optional.ofNullable(respuesta).ifPresent(r -> {
             pago.setIdTransaccion(r.getIdTx());
             pago.setNumeroAutorizacion(r.getNumAutorizacion());
             pago.setCodigoRespuesta(r.getMensaje() != null ? r.getMensaje().getCodigo() : null);
+            pago.setComision(r.getComision());
+            pago.setCodigoCanje(r.getPin());
+            // Algunos productos traen su propia leyenda en la respuesta.
+            Optional.ofNullable(r.getLegend()).filter(l -> !l.isBlank()).ifPresent(pago::setLeyenda);
         });
         return pagoRepository.save(pago);
     }
@@ -437,9 +492,40 @@ public class CompraServiceImpl implements CompraService {
     public PagoResponse obtenerPago(Integer pagoId, Integer clienteIdAutenticado) {
         // Mismo 404 si el pago no existe o si es de otro cliente, para no
         // revelar que ids de pago existen.
-        return pagoRepository.findByIdAndClienteId(pagoId, clienteIdAutenticado)
-                .map(this::aRespuesta)
+        Pago pago = pagoRepository.findByIdAndClienteId(pagoId, clienteIdAutenticado)
                 .orElseThrow(() -> new NegocioException(HttpStatus.NOT_FOUND, "No existe un pago con id " + pagoId));
+        return cuentaRepository.findById(pago.getCuentaId())
+                .map(cuenta -> aComprobante(pago, cuenta))
+                .orElseGet(() -> aRespuesta(pago));
+    }
+
+    /** El pago con los datos del titular, como va en el ticket. */
+    private PagoResponse aComprobante(Pago pago, Cuenta cuenta) {
+        PagoResponse comprobante = aRespuesta(pago);
+        comprobante.setCuenta(enmascarar(cuenta.getNumeroCuenta()));
+        Cliente titular = cuenta.getCliente();
+        comprobante.setCliente(String.join(" ", titular.getNombre(), titular.getApellidoPaterno(),
+                titular.getApellidoMaterno()));
+        return comprobante;
+    }
+
+    private static String enmascarar(String numeroCuenta) {
+        if (numeroCuenta == null || numeroCuenta.length() <= 4) {
+            return numeroCuenta;
+        }
+        return "****" + numeroCuenta.substring(numeroCuenta.length() - 4);
+    }
+
+    /** "Pago de servicio CFE" o "Recarga de $10.00 Telcel". */
+    static String concepto(Pago pago) {
+        String servicio = Optional.ofNullable(pago.getNombreServicio()).orElse("GestoPago");
+        if (pago.getReferencia() != null) {
+            return "Pago de servicio " + servicio;
+        }
+        if (pago.getMonto() == null) {
+            return "Recarga " + servicio;
+        }
+        return "Recarga de " + String.format(Locale.US, "$%,.2f", pago.getMonto()) + " " + servicio;
     }
 
     private PagoResponse aRespuesta(Pago pago) {
@@ -459,6 +545,15 @@ public class CompraServiceImpl implements CompraService {
         respuesta.setNumeroAutorizacion(pago.getNumeroAutorizacion());
         respuesta.setMensaje(pago.getMensaje());
         respuesta.setFecha(pago.getFecha());
+        respuesta.setConcepto(concepto(pago));
+        respuesta.setCodigoRespuesta(pago.getCodigoRespuesta());
+        respuesta.setUpc(pago.getUpc());
+        respuesta.setHoraLocal(pago.getHoraLocal());
+        respuesta.setUnidad(pago.getUnidad());
+        respuesta.setDispositivo(pago.getDispositivo());
+        respuesta.setComision(pago.getComision());
+        respuesta.setCodigoCanje(pago.getCodigoCanje());
+        respuesta.setLeyenda(pago.getLeyenda());
         return respuesta;
     }
 

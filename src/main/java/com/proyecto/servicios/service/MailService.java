@@ -1,5 +1,6 @@
 package com.proyecto.servicios.service;
 
+import com.proyecto.servicios.model.compras.PagoResponse;
 import java.time.LocalDateTime;
 
 public interface MailService {
@@ -11,4 +12,7 @@ public interface MailService {
      * (WEB o MOVIL) mientras ya tenia otra sesion abierta.
      */
     void enviarAlertaInicioSesion(String destinatario, String dispositivo, LocalDateTime fechaHora);
+
+    /** Comprobante (ticket) de un pago, sea exitoso, rechazado o pendiente. */
+    void enviarComprobante(String destinatario, PagoResponse comprobante);
 }

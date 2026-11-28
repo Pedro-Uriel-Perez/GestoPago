@@ -143,15 +143,21 @@ significa que la transacción no se procesó**.
 | Lo que pasa con `sendTx` | Qué hace el sistema | Respuesta |
 |---|---|---|
 | `CODIGO 01` | Descuenta saldo, registra movimiento `COMPRA`, libera la cuenta | `200` |
-| Otro código (`02` saldo del distribuidor, `06` duplicado, etc.) | Rechazo definitivo: no descuenta, libera la cuenta, reenvía el mensaje de GestoPago | `409` |
+| Otro código (`02` saldo del distribuidor, `06` duplicado, etc.) | Rechazo definitivo: no descuenta, libera la cuenta, regresa `estado: RECHAZADO` con el mensaje de GestoPago y el comprobante | `200` |
 | Timeout (`RetryableException`) o 5xx | **No asume fallo.** Llama `confirmTx` con exactamente los mismos parámetros (mismo payload congelado, mismo UPC y `horaLocal`) | según `confirmTx` |
 | `confirmTx` responde `01` | Se trata como éxito y se descuenta | `200` |
-| `confirmTx` responde otro código | Se trata como "no aplicada", no se descuenta | `409` |
+| `confirmTx` responde otro código | Se trata como "no aplicada" (`RECHAZADO`), no se descuenta | `200` |
 | `confirmTx` también falla o vence | **Estado indeterminado**: no descuenta, no reintenta solo, guarda un registro en `conciliaciones_pendientes` y deja la cuenta reservada hasta que expire la reserva, para que no se lance un segundo intento mientras no se sepa si el primero se cobró | `202` |
 | Error claro no recuperable (401/403 del proveedor, token no disponible) | No se procesó; mensaje genérico | `502` / `503` |
 
 `202 Accepted` es intencional: decirle al cliente "falló" podría ser falso
-(pudo haberse cobrado), y decirle "éxito" también.
+(pudo haberse cobrado), y decirle "éxito" también. La operación ya no se
+puede volver a confirmar (un segundo envío podría duplicar el cargo).
+
+Desde 2026-11 los tres resultados (`EXITOSO`, `RECHAZADO`, `PENDIENTE`)
+regresan el mismo cuerpo con `estado` y `comprobante`, y el comprobante
+también se manda por correo (ver `plataforma-pagos.md`, sección 5). Antes,
+un rechazo de GestoPago respondía `409` sin comprobante.
 
 La tabla `conciliaciones_pendientes` (migración V12) guarda cuenta, cliente,
 UPC, producto y monto de cada operación indeterminada, para revisarla

@@ -33,7 +33,7 @@ public class SecurityConfig {
     private static final String[] RUTAS_PUBLICAS = {
             "/productos", "/personas", "/personasActualiza", "/personasElimina",
             "/actuator/**", "/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**",
-            "/nacionalidades"
+            "/nacionalidades", "/catalogos/**", "/validaciones/**"
     };
 
     private final JwtAuthenticationFilter jwtAuthenticationFilter;
